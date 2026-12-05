@@ -44,15 +44,39 @@ class ReceiveAndPickDeviceTest {
     }
 
     @Test fun openWithGotganShowsAnotherAppsFileInTheViewer() {
-        val file = File(context.cacheDir, "content-v1/receive-test/note.full").apply { parentFile!!.mkdirs(); writeText("다른 앱의 텍스트") }
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file, "note.txt")
-        val intent = Intent(context, MainActivity::class.java).setAction(Intent.ACTION_VIEW).setDataAndType(uri, "text/plain").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        // Served by the media provider, not by Gotgan: Gotgan's own provider URIs are refused as a leak of its private files.
+        val resolver = context.contentResolver
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "gotgan-receive-test-${java.util.UUID.randomUUID()}.txt")
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+            put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/QuickFilesTest")
+        }
+        val uri = requireNotNull(resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
         try {
+            resolver.openOutputStream(uri)!!.use { it.write("다른 앱의 텍스트".toByteArray()) }
+            val name = resolver.query(uri, arrayOf(android.provider.MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)!!.use { it.moveToFirst(); it.getString(0) }
+            val intent = Intent(context, MainActivity::class.java).setAction(Intent.ACTION_VIEW).setDataAndType(uri, "text/plain").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             ActivityScenario.launch<MainActivity>(intent).use { scenario ->
                 val model = model(scenario)
                 waitFor { model.state.value.preview?.let { it.entry.location.sourceId == INBOX_SOURCE && !it.loading } == true }
-                assertEquals("note.txt", model.state.value.preview!!.entry.name)
+                assertEquals(name, model.state.value.preview!!.entry.name)
                 assertEquals("다른 앱의 텍스트", model.state.value.preview!!.decodedText)
+            }
+        } finally { resolver.delete(uri, null, null) }
+    }
+
+    @Test fun openingGotgansOwnFileUriIsRefused() {
+        val graph = AppGraph.get(context)
+        val file = File(context.cacheDir, "content-v1/receive-test/note.full").apply { parentFile!!.mkdirs(); writeText("내부 파일") }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file, "note.txt")
+        val intent = Intent(context, MainActivity::class.java).setAction(Intent.ACTION_VIEW).setDataAndType(uri, "text/plain").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val before = graph.repository.inbox.root.list()?.toSet().orEmpty()
+        try {
+            ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+                val model = model(scenario)
+                Thread.sleep(2_000)
+                assertNull("Gotgan's own files must not open as a received file", model.state.value.preview?.takeIf { it.entry.location.sourceId == INBOX_SOURCE })
+                assertEquals(before, graph.repository.inbox.root.list()?.toSet().orEmpty())
             }
         } finally { file.parentFile!!.deleteRecursively() }
     }

@@ -135,7 +135,13 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     private var handing: Job? = null
     private var handoffGeneration = 0
     private val textHistory = mutableListOf<Long>()
-    private class Relist(val location: StorageLocation, val quiet: Boolean)
+    private class Relist(val location: StorageLocation, val quiet: Boolean, val ifChanged: Boolean = false)
+    /** A phone folder's own modified time when its cached listing was read; a folder that still shows it needs no relist. */
+    private val folderStamps = HashMap<String, Long>()
+    private suspend fun folderStamp(source: StorageProvider, location: StorageLocation): Long? =
+        if (!isLocalSource(location.sourceId)) null
+        else try { source.stat(location).modified } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+    private fun keepStamp(location: StorageLocation, stamp: Long?) { if (stamp == null) folderStamps.remove(location.key) else folderStamps[location.key] = stamp }
     /** Re-reads of the open folder; only the latest request matters. */
     private val relists = kotlinx.coroutines.channels.Channel<Relist>(kotlinx.coroutines.channels.Channel.CONFLATED)
 
@@ -143,11 +149,14 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
      * Shows outside changes (downloads, camera, other apps) in an open phone or memory card folder, e.g. when
      * returning to the app. Remote folders keep their cached listing until refreshed, to spare the network.
      */
-    fun revalidate() {
+    fun revalidate() = revalidate(ifChanged = false)
+
+    /** With [ifChanged], a folder whose own modified time is unchanged since it was listed is not read again. */
+    private fun revalidate(ifChanged: Boolean) {
         val current = state.value
         val location = current.location ?: return
         if (current.loading || !isLocalSource(location.sourceId) || !current.hasPermission) return
-        relists.trySend(Relist(location, quiet = true))
+        relists.trySend(Relist(location, quiet = true, ifChanged = ifChanged))
     }
 
     init {
@@ -164,11 +173,16 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                 if (state.value.location != request.location) continue
                 val generation = browseGeneration
                 try {
-                    val entries = provider(request.location.sourceId).list(request.location).filterNot { OperationEngine.isManagedName(it.name) }
+                    val source = provider(request.location.sourceId)
+                    // Read before the listing, so a change made while listing still shows as a newer time next check.
+                    val stamp = folderStamp(source, request.location)
+                    if (request.ifChanged && stamp != null && folderStamps[request.location.key] == stamp) continue
+                    val entries = source.list(request.location).filterNot { OperationEngine.isManagedName(it.name) }
                     val order = SortSpec(state.value.sort, state.value.direction)
                     val sorted = withContext(Dispatchers.Default) { sortedEntries(entries, order) }
                     val presentIds = sorted.mapTo(HashSet()) { it.id }
                     if (generation == browseGeneration && state.value.location == request.location) {
+                        keepStamp(request.location, stamp)
                         mutableState.update { current ->
                             val removedIds = current.entries.filterNot { it.id in presentIds }.mapTo(HashSet()) { it.id }
                             current.copy(entries = sorted, selected = current.selected - removedIds)
@@ -272,13 +286,16 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
             val remembered = graph.dao.saved(viewKey(location))?.value?.let { it == "grid" }
             if (state.value.location == location) mutableState.update { it.copy(gridOverride = remembered) }
         }
-        if (canUseCache) { revalidate(); return }
+        // Going back to a cached phone folder reads it again only if its contents changed meanwhile, so back stays instant.
+        if (canUseCache) { revalidate(ifChanged = true); return }
         browsing = viewModelScope.launch {
             try {
                 val source = provider(location.sourceId)
+                val stamp = folderStamp(source, location)
                 val entries = source.list(location).filterNot { OperationEngine.isManagedName(it.name) }
                 val sorted = withContext(Dispatchers.Default) { sortedEntries(entries, SortSpec(state.value.sort, state.value.direction)) }
                 if (generation == browseGeneration) {
+                    keepStamp(location, stamp)
                     mutableState.update { it.copy(entries = sorted, loading = false, error = null, writable = source.capabilities.writable) }
                     rememberFolder()
                 }

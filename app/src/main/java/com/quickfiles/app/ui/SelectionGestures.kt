@@ -12,6 +12,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
 import androidx.compose.runtime.withFrameNanos
 import kotlin.math.abs
 
@@ -69,7 +70,8 @@ internal fun Modifier.selectionGestures(
     hits: () -> List<SelectionHit>,
     selected: () -> Set<String>,
     apply: (Set<String>, Boolean) -> Unit,
-    scroll: suspend (Float) -> Unit,
+    /** Scrolls the collection and returns how far it actually moved. */
+    scroll: suspend (Float) -> Float,
     pinch: ((Float, Offset) -> Unit)? = null,
     /** Called once when a long press starts a selection stroke, for haptic confirmation. */
     started: () -> Unit = {},
@@ -102,17 +104,25 @@ internal fun Modifier.selectionGestures(
                 val pointers = linkedMapOf(first.id to first.position)
                 val edge = 56.dp.toPx()
                 val maxPerSecond = 1600.dp.toPx()
+                // Signalled on every pointer event, so the edge scroller can sleep while the finger rests away from an edge.
+                val moved = Channel<Unit>(Channel.CONFLATED)
                 val scrolling = scrollScope.launch {
-                    // Paced by the display's frames, so the list moves once per frame at any refresh rate.
+                    // Paced by the display's frames, so the list moves once per frame at any refresh rate. Frames are
+                    // asked for only while a finger is in an edge band: a held stroke elsewhere leaves the UI idle.
                     var previousFrame = 0L
+                    // Set once the list stops moving (its start or end): no more frames until the finger moves again.
+                    var stalled = false
                     while (isActive) {
+                        val waiting = pointers.values.firstOrNull() ?: break
+                        if (stalled || edgeScrollSpeed(waiting.y, size.height.toFloat(), edge) == 0f) { previousFrame = 0L; stalled = false; moved.receive(); continue }
                         val now = withFrameNanos { it }
                         val elapsed = if (previousFrame == 0L) 0f else ((now - previousFrame) / 1_000_000_000f).coerceAtMost(.05f)
                         previousFrame = now
                         val primary = pointers.values.firstOrNull() ?: break
                         val speed = edgeScrollSpeed(primary.y, size.height.toFloat(), edge)
                         if (speed != 0f && elapsed > 0f) {
-                            scroll(speed * maxPerSecond * elapsed)
+                            val requested = speed * maxPerSecond * elapsed
+                            if (abs(scroll(requested)) < abs(requested) / 2) stalled = true
                             val newIds = stroke.visit(hits().filter { hit -> pointers.values.any(hit.bounds::contains) }.map { it.id })
                             if (newIds.isNotEmpty()) apply(newIds, stroke.selecting)
                         }
@@ -135,6 +145,7 @@ internal fun Modifier.selectionGestures(
                         }
                         val newIds = stroke.visit(touched)
                         if (newIds.isNotEmpty()) apply(newIds, stroke.selecting)
+                        moved.trySend(Unit)
                     } while (next.changes.any { it.pressed })
                 } finally { scrolling.cancel() }
             } else {

@@ -18,11 +18,13 @@ class PdfDocument private constructor(private val context: Context, private val 
     private val service: IPdfService, private val input: ParcelFileDescriptor, private val thread: HandlerThread,
     private val channel: SeekableByteChannel, val pages: Int) : Closeable {
     /** Recently rendered pages, so scrolling back to a page shows it again without rendering it again. */
-    private val rendered = object : LruCache<Long, Bitmap>(RENDER_CACHE_BYTES) { override fun sizeOf(key: Long, value: Bitmap) = value.byteCount }
+    // Sized from the dimensions, which stay readable after a caller recycles a page it was given; byteCount drops to 0
+    // then, and LruCache refuses a size that changes while the entry is cached.
+    private val rendered = object : LruCache<Long, Bitmap>(RENDER_CACHE_BYTES) { override fun sizeOf(key: Long, value: Bitmap) = value.width * value.height * 4 }
 
     suspend fun render(page: Int, width: Int): Bitmap = withContext(Dispatchers.IO) {
         val key = page.toLong() shl 32 or width.toLong()
-        rendered.get(key)?.let { return@withContext it }
+        rendered.get(key)?.let { if (!it.isRecycled) return@withContext it else rendered.remove(key) }
         val (read, write) = ParcelFileDescriptor.createPipe()
         val bitmap = coroutineScope {
             // The service writes into the pipe while this side reads, so neither waits on a full pipe buffer.
