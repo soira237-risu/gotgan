@@ -44,7 +44,7 @@ class PdfDocument private constructor(private val context: Context, private val 
         /** Reads one page the isolated service rendered. The service is untrusted, so the size is checked before allocating. */
         internal fun readPage(input: java.io.DataInputStream): Bitmap {
             val w = input.readInt(); val h = input.readInt()
-            if (w !in 1..2048 || h !in 1..4096) throw java.io.IOException("PDF 페이지 크기가 올바르지 않습니다.")
+            if (w !in 1..PDF_MAX_WIDTH || h !in 1..PDF_MAX_HEIGHT) throw java.io.IOException("PDF 페이지 크기가 올바르지 않습니다.")
             val bytes = ByteArray(w * h * 4); input.readFully(bytes)
             return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(ByteBuffer.wrap(bytes)) }
         }

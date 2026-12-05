@@ -7,6 +7,10 @@ import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 
+/** Largest page bitmap the service draws; the app refuses anything outside these bounds. */
+internal const val PDF_MAX_WIDTH = 2048
+internal const val PDF_MAX_HEIGHT = 4096
+
 /** Untrusted PDF parsing has neither filesystem permissions nor network access. */
 class PdfService : Service() {
     private var renderer: PdfRenderer? = null
@@ -17,8 +21,8 @@ class PdfService : Service() {
         @Synchronized override fun render(page: Int, width: Int, output: ParcelFileDescriptor) {
             ParcelFileDescriptor.AutoCloseOutputStream(output).use { stream ->
                 renderer!!.openPage(page).use { pdf ->
-                    val w = width.coerceIn(256, 2048)
-                    val h = (w.toDouble() * pdf.height / pdf.width).toInt().coerceIn(1, 4096)
+                    val w = width.coerceIn(256, PDF_MAX_WIDTH)
+                    val h = (w.toDouble() * pdf.height / pdf.width).toInt().coerceIn(1, PDF_MAX_HEIGHT)
                     val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                     try {
                         bitmap.eraseColor(Color.WHITE); pdf.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)

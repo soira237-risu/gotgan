@@ -38,7 +38,7 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
 
     suspend fun thumbnail(provider: StorageProvider, entry: FileEntry, size: Int = 320): File? =
         if (!entry.isVideo && !entry.isAudio) null else make(entry, size) {
-            if (provider is LocalStorageProvider) local(provider.fileForRead(entry.location), entry, size)
+            if (provider is FileBackedProvider) local(provider.fileForRead(entry.location), entry, size)
             else if (provider.capabilities.rangedRead) remote(provider, entry, size)
             else null
         }
@@ -50,7 +50,7 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
     suspend fun image(provider: StorageProvider, entry: FileEntry, fullAllowed: (Long?) -> Boolean,
         original: suspend () -> ContentCache.Lease, size: Int = 320): File? =
         if (!entry.isImage || FileFormats.extension(entry.name) == "svg") null else make(entry, size) {
-            if (provider is LocalStorageProvider) {
+            if (provider is FileBackedProvider) {
                 val file = provider.fileForRead(entry.location)
                 (if (FileFormats.extension(entry.name) in EXIF_PREVIEW) embedded({ ExifInterface(file) }, size) else null)
                     ?: decodes.withPermit { decodeFile(file, size) }
@@ -68,6 +68,8 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
 
     /** Returns the cached thumbnail, or makes one with [create]; a null bitmap from [create] is remembered as a miss. */
     private suspend fun make(entry: FileEntry, size: Int, create: suspend () -> Bitmap?): File? = withContext(Dispatchers.IO) {
+        // Thumbnails outlive the session on disk; a locked file's frame must not.
+        if (entry.location.sourceId == VAULT_SOURCE) return@withContext null
         root.mkdirs()
         val key = hash("${entry.id}:${entry.size}:${entry.modified}:${entry.etag}:$size")
         val target = File(root, "$key.jpg"); val miss = File(root, "$key.none")
