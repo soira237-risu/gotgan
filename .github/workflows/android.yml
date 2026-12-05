@@ -1,5 +1,5 @@
-# Unit tests, lint, a debug APK and an R8-minified release build on every push and pull request.
-# Device and NAS checks stay local; signed releases come from release.yml on vX.Y.Z tags.
+# Unit tests, lint, a debug APK, a compiled device-test APK and an R8-minified release build on every push and pull request.
+# Device tests run on an emulator in device-tests.yml; NAS and real-phone checks stay on a phone; signed releases come from release.yml on vX.Y.Z tags.
 name: Android CI
 
 on:
@@ -40,6 +40,10 @@ jobs:
       # Catches missing R8 keep rules (missing classes, broken shrink) before a tag is pushed.
       - name: Minified release build
         run: ./gradlew :app:assembleRelease --stacktrace
+
+      # Device tests run in device-tests.yml, but a compile error should fail here, in minutes.
+      - name: Device test APK compiles
+        run: ./gradlew :app:assembleDebugAndroidTest --stacktrace
 
       - name: Test and lint reports
         if: always()
