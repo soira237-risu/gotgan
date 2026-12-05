@@ -19,11 +19,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.media3.common.Player
-import kotlinx.coroutines.delay
 
 internal val PlayerIvory = Color(0xFFFAF9F5)
-internal val PlayerApricot = Color(0xFFF0A889)
+
 /** Neutral media glass: palette tints never shift the picture's colors. */
 internal val PlayerPanel = Color(0xB81C1C1E)
 
@@ -73,7 +71,7 @@ internal fun PlayerSeekHint(preview: SeekPreview, modifier: Modifier = Modifier)
     val delta = (preview.target - preview.origin) / 1000
     Column(modifier.background(PlayerPanel, RoundedCornerShape(24.dp)).border(1.dp, Color.White.copy(alpha = .14f), RoundedCornerShape(24.dp)).padding(horizontal = 24.dp, vertical = 12.dp)
         .testTag("player-seek-preview"), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text("${if (delta < 0) "−" else "+"}${kotlin.math.abs(delta)}초", color = PlayerApricot, fontSize = 28.sp)
+        Text("${if (delta < 0) "−" else "+"}${kotlin.math.abs(delta)}초", color = MaterialTheme.colorScheme.primary, fontSize = 28.sp)
         Text(clockText(preview.target), color = PlayerIvory, fontSize = 16.sp, modifier = Modifier.testTag("player-seek-target"))
         Text(if (preview.fine) "정밀 탐색 · 1/5" else "아래로 내리면 정밀 탐색", color = PlayerIvory,
             style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("player-seek-mode"))
@@ -82,14 +80,12 @@ internal fun PlayerSeekHint(preview: SeekPreview, modifier: Modifier = Modifier)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun PlayerTimeline(player: Player?, detail: PlaybackDetails, preview: SeekPreview?,
+internal fun PlayerTimeline(position: Long, detail: PlaybackDetails, preview: SeekPreview?,
     onStart: () -> Unit, onCommit: (Long) -> Unit, onSeeking: (Boolean) -> Unit) {
-    var position by remember(detail.mediaId) { mutableLongStateOf(0) }
     var dragging by remember(detail.mediaId) { mutableStateOf<Float?>(null) }
     val endSeeking by rememberUpdatedState(onSeeking)
     DisposableEffect(detail.mediaId) { onDispose { endSeeking(false) } }
-    LaunchedEffect(player, detail.mediaId) { while (true) { position = player?.currentPosition?.coerceAtLeast(0) ?: 0; delay(250) } }
-    val shown = preview?.target ?: dragging?.toLong() ?: position
+    val shown = timelinePosition(preview, dragging, position)
     val timeline: @Composable (Modifier) -> Unit = { modifier ->
         Slider(value = shown.toFloat().coerceIn(0f, detail.duration.coerceAtLeast(1).toFloat()),
             valueRange = 0f..detail.duration.coerceAtLeast(1).toFloat(), enabled = detail.seekable && preview == null,
@@ -98,14 +94,14 @@ internal fun PlayerTimeline(player: Player?, detail: PlaybackDetails, preview: S
                 dragging = it; onSeeking(true)
             },
             onValueChangeFinished = {
-                dragging?.let { onCommit(it.toLong()); position = it.toLong() }
+                dragging?.let { onCommit(it.toLong()) }
                 dragging = null; onSeeking(false)
             },
             thumb = { Box(Modifier.size(if (dragging != null) 16.dp else 14.dp).background(if (detail.seekable) Color.White else Color.Gray, CircleShape)) },
             track = { slider ->
                 Box(Modifier.fillMaxWidth().height(4.dp).background(Color.White.copy(alpha = .22f), CircleShape)) {
                     Box(Modifier.fillMaxWidth((slider.value / detail.duration.coerceAtLeast(1)).coerceIn(0f, 1f))
-                        .fillMaxHeight().background(if (detail.seekable) PlayerApricot else Color.Gray, CircleShape))
+                        .fillMaxHeight().background(if (detail.seekable) MaterialTheme.colorScheme.primary else Color.Gray, CircleShape))
                 }
             },
             modifier = modifier.heightIn(min = 48.dp).testTag("player-timeline").semantics {

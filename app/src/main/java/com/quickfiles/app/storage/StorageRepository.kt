@@ -8,17 +8,26 @@ class StorageRepository(context: Context, private val additionalProvider: (suspe
     val connections = ConnectionStore(context.applicationContext)
     val local = LocalStorageProvider(Environment.getExternalStorageDirectory()) { Environment.isExternalStorageManager() }
     val volumes = RemovableVolumes(context)
-    val inbox = Inbox(java.io.File(context.applicationContext.filesDir, "inbox"))
+    val inbox = Inbox(
+        java.io.File(context.applicationContext.filesDir, "inbox"),
+        authorityOwner = { context.applicationContext.packageManager.resolveContentProvider(it, 0)?.packageName },
+        ownPackage = context.applicationContext.packageName,
+    )
+    val offline = OfflineStore(java.io.File(context.applicationContext.filesDir, "offline"))
+    /** Decrypted copies go to `vault-open`, which the file provider may share while the vault is unlocked. */
+    val vault = Vault(java.io.File(context.applicationContext.filesDir, "vault"), java.io.File(context.applicationContext.filesDir, "vault-open"), KeystoreGuard())
     suspend fun provider(id: String): StorageProvider {
         additionalProvider?.invoke(id)?.let { return it }
         if (id == LOCAL_SOURCE) return local
         if (id == INBOX_SOURCE) return inbox.provider
+        if (id == OFFLINE_SOURCE) return offline.provider
+        if (id == VAULT_SOURCE) return vault.provider
         if (isVolumeSource(id)) return volumes.provider(id)
             ?: throw StorageException(StorageError.NOT_FOUND, "이동식 저장소가 연결되어 있지 않습니다. USB를 다시 연결해 주세요.")
         val profile = connections.profiles.first().firstOrNull { it.id == id }
             ?: throw StorageException(StorageError.NOT_FOUND, "저장소 연결을 찾을 수 없습니다.")
-        if (profile.protocol == Protocol.WEBDAV) return WebDavProvider(id, profile.url, profile.username, connections.password(profile))
-        // SMB and SFTP keep a logged-in session, so one provider per saved profile version is reused.
+        // SMB and SFTP keep a logged-in session, so one provider per saved profile version is reused. WebDAV is reused too:
+        // building one decrypts the password through the keystore, which every thumbnail, stat and read would repeat.
         synchronized(sessions) { sessions[id]?.takeIf { it.first == profile }?.let { return it.second } }
         val created = connect(id, profile.url, profile.username, connections.password(profile))
         val replaced = synchronized(sessions) {

@@ -41,6 +41,9 @@ data class PreviewState(
     val token: String = UUID.randomUUID().toString(),
 )
 
+/** A passing confirmation shown as a snackbar; [id] lets the same text show again. */
+data class Toast(val message: String, val id: Long = System.nanoTime())
+
 data class Handoff(val name: String, val read: Long = 0, val total: Long? = null, val title: String = "다른 앱으로 열기")
 
 /** An app asked Gotgan to pick files (ACTION_GET_CONTENT); tapping a matching file returns it instead of opening it. */
@@ -63,7 +66,11 @@ data class ConnectionEditor(
     val token: String = UUID.randomUUID().toString(), val existing: ConnectionProfile? = null,
     val name: String = "", val url: String = "", val username: String = "", val password: String = "",
     val busy: Boolean = false, val result: String? = null,
+    /** An SFTP server key the user is asked to compare with the server before Gotgan signs in. */
+    val hostKey: PendingHostKey? = null,
 )
+
+data class PendingHostKey(val host: String, val key: String, val fingerprint: String)
 
 data class ExplorerState(
     val profiles: List<ConnectionProfile> = emptyList(), val profilesReady: Boolean = false,
@@ -84,9 +91,14 @@ data class ExplorerState(
     val gridOverride: Boolean? = null,
     /** A file being fetched so another app can open it; null when idle. */
     val handoff: Handoff? = null,
+    /** A confirmation that needs no answer; errors and questions use [notice] instead. */
+    val toast: Toast? = null,
 )
 
 private data class FolderSnapshot(val entries: List<FileEntry>, val sort: SortOrder, val index: Int, val offset: Int, val direction: SortDirection, val anchor: ViewportAnchor)
+
+/** How often a running recursive search shows what it has found so far. */
+private const val SEARCH_PUBLISH_MS = 250L
 
 class ExplorerViewModel(application: Application, private val saved: SavedStateHandle, val tabId: String = "A") : AndroidViewModel(application) {
     /** Image tiles now on screen, so the viewer can grow from the tapped one and fly back into the current one. */
@@ -123,39 +135,82 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     private var handing: Job? = null
     private var handoffGeneration = 0
     private val textHistory = mutableListOf<Long>()
+    private class Relist(val location: StorageLocation, val quiet: Boolean, val ifChanged: Boolean = false)
+    /** A phone folder's own modified time when its cached listing was read; a folder that still shows it needs no relist. */
+    private val folderStamps = HashMap<String, Long>()
+    private suspend fun folderStamp(source: StorageProvider, location: StorageLocation): Long? =
+        if (!isLocalSource(location.sourceId)) null
+        else try { source.stat(location).modified } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+    private fun keepStamp(location: StorageLocation, stamp: Long?) { if (stamp == null) folderStamps.remove(location.key) else folderStamps[location.key] = stamp }
+    /** Re-reads of the open folder; only the latest request matters. */
+    private val relists = kotlinx.coroutines.channels.Channel<Relist>(kotlinx.coroutines.channels.Channel.CONFLATED)
+
+    /**
+     * Shows outside changes (downloads, camera, other apps) in an open phone or memory card folder, e.g. when
+     * returning to the app. Remote folders keep their cached listing until refreshed, to spare the network.
+     */
+    fun revalidate() = revalidate(ifChanged = false)
+
+    /** With [ifChanged], a folder whose own modified time is unchanged since it was listed is not read again. */
+    private fun revalidate(ifChanged: Boolean) {
+        val current = state.value
+        val location = current.location ?: return
+        if (current.loading || !isLocalSource(location.sourceId) || !current.hasPermission) return
+        relists.trySend(Relist(location, quiet = true, ifChanged = ifChanged))
+    }
 
     init {
         viewModelScope.launch {
+            // Collect quickly so a burst of changes never fills the engine's buffer; the listing itself is conflated below.
             graph.operations.changed.collect { location ->
                 folders.remove(location.key)
                 if (isVolumeSource(location.sourceId)) graph.repository.volumes.refresh()
-                if (state.value.location == location) {
-                    val generation = browseGeneration
-                    try {
-                        val entries = provider(location.sourceId).list(location).filterNot { OperationEngine.isManagedName(it.name) }
-                        val order = SortSpec(state.value.sort, state.value.direction)
-                        val sorted = withContext(Dispatchers.Default) { sortedEntries(entries, order) }
-                        val presentIds = sorted.mapTo(HashSet()) { it.id }
-                        if (generation == browseGeneration) {
-                            mutableState.update { current ->
-                                val removedIds = current.entries.filterNot { it.id in presentIds }.mapTo(HashSet()) { it.id }
-                                current.copy(entries = sorted, selected = current.selected - removedIds)
-                            }
-                            rememberFolder()
+                if (state.value.location == location) relists.trySend(Relist(location, quiet = false))
+            }
+        }
+        viewModelScope.launch {
+            for (request in relists) {
+                if (state.value.location != request.location) continue
+                val generation = browseGeneration
+                try {
+                    val source = provider(request.location.sourceId)
+                    // Read before the listing, so a change made while listing still shows as a newer time next check.
+                    val stamp = folderStamp(source, request.location)
+                    if (request.ifChanged && stamp != null && folderStamps[request.location.key] == stamp) continue
+                    val entries = source.list(request.location).filterNot { OperationEngine.isManagedName(it.name) }
+                    val order = SortSpec(state.value.sort, state.value.direction)
+                    val sorted = withContext(Dispatchers.Default) { sortedEntries(entries, order) }
+                    val presentIds = sorted.mapTo(HashSet()) { it.id }
+                    if (generation == browseGeneration && state.value.location == request.location) {
+                        keepStamp(request.location, stamp)
+                        mutableState.update { current ->
+                            val removedIds = current.entries.filterNot { it.id in presentIds }.mapTo(HashSet()) { it.id }
+                            current.copy(entries = sorted, selected = current.selected - removedIds)
                         }
-                    } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { notice(readableError(e)) }
-                }
+                        rememberFolder()
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { if (!request.quiet && generation == browseGeneration) notice(readableError(e)) }
             }
         }
         refreshPlaces()
+        viewModelScope.launch {
+            // Locking (by hand, or after the app has been away) closes whatever was open from the vault.
+            vault.items.collect { items ->
+                if (items != null) return@collect
+                folders.keys.filter { it.substringBefore(':') == VAULT_SOURCE }.forEach { folders.remove(it) }
+                if (state.value.location?.sourceId == VAULT_SOURCE || state.value.preview?.entry?.location?.sourceId == VAULT_SOURCE) {
+                    home(); inform("잠금 보관함을 잠갔습니다.")
+                }
+            }
+        }
         viewModelScope.launch {
             volumes.collect { mounted ->
                 val ids = mounted.mapTo(HashSet()) { it.sourceId }
                 folders.keys.filter { isVolumeSource(it.substringBefore(':')) && it.substringBefore(':') !in ids }.forEach { folders.remove(it) }
                 val location = state.value.location
                 if (location != null && isVolumeSource(location.sourceId) && location.sourceId !in ids) {
-                    home(); notice("이동식 저장소가 분리되어 저장소 목록으로 돌아왔습니다.")
+                    home(); inform("이동식 저장소가 분리되어 저장소 목록으로 돌아왔습니다.")
                 }
             }
         }
@@ -169,7 +224,8 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                         val source = saved.get<String>("source") ?: persisted?.optString("source")
                         if (!source.isNullOrBlank()) {
                             val location = runCatching { StorageLocation(source!!, saved["path"] ?: persisted?.optString("path").orEmpty()) }.getOrNull()
-                            if (location != null) {
+                            // A tab left in the vault comes back at home rather than asking for a fingerprint at launch.
+                            if (location != null && location.sourceId != VAULT_SOURCE) {
                                 val sort = runCatching { SortOrder.valueOf(saved["sort"] ?: persisted?.optString("sort", "NAME") ?: "NAME") }.getOrDefault(SortOrder.NAME)
                                 val index = saved.get<Int>("index") ?: persisted?.optInt("index") ?: 0
                                 val offset = saved.get<Int>("offset") ?: persisted?.optInt("offset") ?: 0
@@ -185,12 +241,29 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
 
     suspend fun provider(sourceId: String): StorageProvider = graph.repository.provider(sourceId)
 
+    /** A home-screen shortcut opened this folder; it wins over the folder this tab would otherwise restore. */
+    fun openShortcut(location: StorageLocation) {
+        restored = true
+        closePreview()
+        navigate(location)
+    }
+    /** Pins the current folder to the launcher. */
+    fun pinShortcut() {
+        val location = state.value.location ?: return
+        val label = location.path.substringAfterLast('/').ifEmpty { sourceName(location.sourceId) }
+        if (!FolderShortcuts.pin(getApplication(), location, label)) notice("이 홈 화면 앱은 바로가기 추가를 지원하지 않습니다.")
+    }
+
     fun sourceName(sourceId: String) = if (sourceId == LOCAL_SOURCE) "휴대폰 저장소"
         else if (sourceId == INBOX_SOURCE) "받은 파일"
+        else if (sourceId == OFFLINE_SOURCE) "기기에 보관한 파일"
+        else if (sourceId == VAULT_SOURCE) "잠금 보관함"
         else if (isVolumeSource(sourceId)) graph.repository.volumes.volume(sourceId)?.name ?: "이동식 저장소 (분리됨)"
         else state.value.profiles.firstOrNull { it.id == sourceId }?.name ?: "서버"
 
     fun navigate(location: StorageLocation, refresh: Boolean = false, restoredSort: SortOrder? = null, restoredIndex: Int = 0, restoredOffset: Int = 0, restoredDirection: SortDirection? = null, restoredAnchor: ViewportAnchor? = null) {
+        // Every way into the vault (home, favorites, shortcuts) asks for the fingerprint or screen lock first.
+        if (location.sourceId == VAULT_SOURCE && !vault.isUnlocked) { openVault(location); return }
         rememberFolder()
         searching?.cancel(); searchGeneration++; searchReturn = null
         closePreview()
@@ -208,18 +281,21 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
             index = index, offset = offset, direction = direction, anchor = anchor, searchOpen = false, viewportEpoch = it.viewportEpoch + 1, loading = !canUseCache, error = null, selected = emptySet(), query = "", searchResults = null, searching = false, kind = null, date = null, size = null,
             gridOverride = if (it.location == location) it.gridOverride else null, writable = !isLocalSource(location.sourceId) || it.hasPermission) }
         savePosition()
-        viewModelScope.launch { graph.dao.save(SavedValue("recent:${location.key}", location.encode())); refreshPlaces() }
+        if (location.sourceId != VAULT_SOURCE) viewModelScope.launch { graph.dao.save(SavedValue("recent:${location.key}", location.encode())); refreshPlaces() }
         viewModelScope.launch {
             val remembered = graph.dao.saved(viewKey(location))?.value?.let { it == "grid" }
             if (state.value.location == location) mutableState.update { it.copy(gridOverride = remembered) }
         }
-        if (canUseCache) return
+        // Going back to a cached phone folder reads it again only if its contents changed meanwhile, so back stays instant.
+        if (canUseCache) { revalidate(ifChanged = true); return }
         browsing = viewModelScope.launch {
             try {
                 val source = provider(location.sourceId)
+                val stamp = folderStamp(source, location)
                 val entries = source.list(location).filterNot { OperationEngine.isManagedName(it.name) }
                 val sorted = withContext(Dispatchers.Default) { sortedEntries(entries, SortSpec(state.value.sort, state.value.direction)) }
                 if (generation == browseGeneration) {
+                    keepStamp(location, stamp)
                     mutableState.update { it.copy(entries = sorted, loading = false, error = null, writable = source.capabilities.writable) }
                     rememberFolder()
                 }
@@ -395,7 +471,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                 try {
                     // A file from elsewhere (e.g. another app) must not start this folder's playlist instead.
                     graph.playback.play(entry, state.value.entries.takeIf { list -> list.any { it.id == entry.id } } ?: listOf(entry))
-                    getApplication<Application>().startActivity(android.content.Intent(getApplication(), com.quickfiles.app.playback.PlayerActivity::class.java).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    com.quickfiles.app.playback.openPlayer(getApplication(), music = entry.isAudio)
                 } catch (e: Exception) { if (e is CancellationException) throw e; notice(readableError(e)) }
             }
             return
@@ -430,11 +506,20 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                 imageLease = lease
                 val document = if (entry.isText) TextDocument.read(source, entry) else null
                 val text = document?.let { TextPreview(it.bytes, !it.complete) }
-                val pdf = if (entry.isPdf) PdfDocument.open(getApplication(), entry) else null
-                val archive = if (entry.isArchive) ArchiveDocument.open(graph.cache.channel(source, entry), ArchiveFormat.detect(entry.name) ?: ArchiveFormat.Zip) else null
-                val decoded = withContext(Dispatchers.Default) { document?.decode().orEmpty() }
-                if (generation == viewGeneration) mutableState.update { it.copy(preview = it.preview?.copy(loading = false, asset = lease?.file, text = text, document = document, decodedText = decoded, pdf = pdf, archive = archive)) }
-                else { pdf?.close(); archive?.close() }
+                // Opened documents belong to this load until the preview state takes them; a cancelled or
+                // superseded load closes them, or the PDF process binding and cache pins would leak.
+                var pdf: PdfDocument? = null; var archive: ArchiveDocument? = null; var handedOver = false
+                try {
+                    pdf = if (entry.isPdf) PdfDocument.open(getApplication(), entry) else null
+                    archive = if (entry.isArchive) ArchiveDocument.open(graph.cache.channel(source, entry), ArchiveFormat.detect(entry.name) ?: ArchiveFormat.Zip) else null
+                    val decoded = withContext(Dispatchers.Default) { document?.decode().orEmpty() }
+                    if (generation == viewGeneration) {
+                        mutableState.update { it.copy(preview = it.preview?.copy(loading = false, asset = lease?.file, text = text, document = document, decodedText = decoded, pdf = pdf, archive = archive)) }
+                        handedOver = true
+                    }
+                } finally {
+                    if (!handedOver && (pdf != null || archive != null)) { val p = pdf; val a = archive; graph.scope.launch { p?.close(); a?.close() } }
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { DiagnosticLog.record("PREVIEW", "read", e); if (generation == viewGeneration) mutableState.update { it.copy(preview = it.preview?.copy(loading = false, error = readableError(e))) } }
         }
@@ -472,13 +557,33 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         editing?.cancel()
         mutableState.update { it.copy(editor = ConnectionEditor(existing = profile, name = profile?.name.orEmpty(), url = profile?.url.orEmpty(), username = profile?.username.orEmpty())) }
     }
-    fun updateEditor(edit: ConnectionEditor) { mutableState.update { it.copy(editor = edit.copy(result = null)) } }
+    fun updateEditor(edit: ConnectionEditor) { mutableState.update { it.copy(editor = edit.copy(result = null, hostKey = null)) } }
+
+    /** The user compared the fingerprint with the server and accepted it; check the connection again with it. */
+    fun trustHostKey() {
+        val edit = state.value.editor ?: return
+        val pending = edit.hostKey ?: return
+        if (edit.busy) return
+        mutableState.update { it.copy(editor = edit.copy(busy = true, hostKey = null, result = null)) }
+        editing = viewModelScope.launch {
+            try { store.trust(pending.host, pending.key) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (state.value.editor?.token == edit.token) mutableState.update { it.copy(editor = it.editor?.copy(busy = false, result = readableError(e))) }
+                return@launch
+            }
+            if (state.value.editor?.token == edit.token) {
+                mutableState.update { it.copy(editor = it.editor?.copy(busy = false)) }
+                checkOrSaveConnection(false)
+            }
+        }
+    }
     fun closeEditor() { editing?.cancel(); mutableState.update { it.copy(editor = null) } }
 
     fun checkOrSaveConnection(save: Boolean) {
         val edit = state.value.editor ?: return
         if (edit.busy) return
-        mutableState.update { it.copy(editor = edit.copy(busy = true, result = null)) }
+        mutableState.update { it.copy(editor = edit.copy(busy = true, result = null, hostKey = null)) }
         editing = viewModelScope.launch {
             try {
                 require(edit.name.isNotBlank()) { "연결 이름을 입력해 주세요." }
@@ -490,6 +595,12 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                         val pending = graph.dao.tasks().first().any { it.state !in listOf("COMPLETE", "CANCELLED") && it.payload.contains(previous.id) }
                         if (pending) throw StorageException(StorageError.BUSY, "이 연결의 파일 작업을 완료하거나 취소한 뒤 수정해 주세요.")
                         if ((previous.url != edit.url || previous.username != edit.username) && graph.dao.trashItems().first().any { it.source == previous.id && it.state != "RESTORED" }) throw StorageException(StorageError.BUSY, "이 연결의 휴지통 항목을 복원하거나 비운 뒤 주소·계정을 변경해 주세요. 새 연결을 추가할 수도 있습니다.")
+                    }
+                    // An SFTP server whose key the user has not accepted asks for that first, so saving never skips it.
+                    val address = validatedAddress(edit.url)
+                    if (Protocol.of(address) == Protocol.SFTP && store.known(RemoteAddress.parse(address).hostKey) == null) {
+                        val probe = graph.repository.connect(edit.existing?.id ?: "connection-test", address, edit.username, password)
+                        try { probe.list(StorageLocation(edit.existing?.id ?: "connection-test")) } finally { (probe as? java.io.Closeable)?.close() }
                     }
                     // Purge before committing credentials, even if the saving job is cancelled later.
                     edit.existing?.id?.let { sourceId ->
@@ -503,10 +614,13 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                     val sourceId = edit.existing?.id ?: "connection-test"
                     val provider = graph.repository.connect(sourceId, validatedAddress(edit.url), edit.username, password)
                     val entries = try { provider.list(StorageLocation(sourceId)) } finally { (provider as? java.io.Closeable)?.close() }
-                    val key = (provider as? SftpProvider)?.newlyTrustedKey?.let { "\n처음 본 서버 키를 신뢰했습니다: $it" }.orEmpty()
-                    if (state.value.editor?.token == edit.token) mutableState.update { it.copy(editor = it.editor?.copy(busy = false, result = "연결 성공 · 항목 ${entries.size}개$key")) }
+                    if (state.value.editor?.token == edit.token) mutableState.update { it.copy(editor = it.editor?.copy(busy = false, result = "연결 성공 · 항목 ${entries.size}개")) }
                 }
             } catch (e: CancellationException) { throw e }
+            catch (e: UnverifiedHostKeyException) {
+                val message = "처음 연결하는 서버입니다. 아래 서버 키 지문이 서버에서 확인한 값과 같을 때만 신뢰해 주세요. 신뢰하기 전에는 비밀번호를 보내지 않습니다.\n${e.fingerprint}"
+                if (state.value.editor?.token == edit.token) mutableState.update { it.copy(editor = it.editor?.copy(busy = false, result = message, hostKey = PendingHostKey(e.host, e.key, e.fingerprint))) }
+            }
             catch (e: Exception) {
                 val message = if (e is IllegalArgumentException) e.message else readableError(e)
                 if (state.value.editor?.token == edit.token) mutableState.update { it.copy(editor = it.editor?.copy(busy = false, result = message)) }
@@ -529,7 +643,11 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         }
     }
 
+    /** A problem or instruction the user must acknowledge: shown as a dialog. */
     fun notice(message: String?) { mutableState.update { it.copy(notice = message) } }
+    /** A confirmation that something worked: shown briefly as a snackbar above the dock. */
+    fun inform(message: String) { mutableState.update { it.copy(toast = Toast(message)) } }
+    fun toastShown(id: Long) { mutableState.update { if (it.toast?.id == id) it.copy(toast = null) else it } }
     fun visibleEntries(): List<FileEntry> = filters().let { filters ->
         val now = System.currentTimeMillis()
         (state.value.searchResults ?: state.value.entries).filter { (settings.value.showHidden || !it.name.startsWith('.')) && it.name.contains(state.value.query, ignoreCase = true) && filters.matches(it, now) }
@@ -570,15 +688,23 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
             try {
                 val source = provider(root.sourceId); val queue = ArrayDeque<StorageLocation>(); queue.add(root)
                 val found = mutableListOf<FileEntry>()
+                // Results are sorted and shown at most every SEARCH_PUBLISH_MS and once at the end, not after every folder:
+                // each publish sorts everything found so far and recomposes the list.
+                var published = 0; var lastPublish = 0L
                 while (queue.isNotEmpty()) {
                     ensureActive()
                     val entries = source.list(queue.removeFirst()).filterNot { OperationEngine.isManagedName(it.name) }
                     for (entry in entries) {
                         if (entry.name.contains(term, true) && (term.isNotBlank() || filters.matches(entry))) found += entry
-                        if (entry.isDirectory && (settings.value.showHidden || !entry.name.startsWith('.'))) queue.add(entry.location)
+                        if (entry.isDirectory && !entry.isLink && (settings.value.showHidden || !entry.name.startsWith('.'))) queue.add(entry.location)
                     }
                     ensureActive()
-                    if (generation == searchGeneration) mutableState.update { it.copy(searchResults = sortedEntries(found.toList(), SortSpec(it.sort, it.direction))) }
+                    val now = System.nanoTime()
+                    if (found.size != published && (queue.isEmpty() || now - lastPublish >= SEARCH_PUBLISH_MS * 1_000_000)) {
+                        published = found.size; lastPublish = now
+                        val snapshot = found.toList()
+                        if (generation == searchGeneration) mutableState.update { it.copy(searchResults = sortedEntries(snapshot, SortSpec(it.sort, it.direction))) }
+                    }
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { if (generation == searchGeneration) notice("일부 폴더를 검색하지 못했습니다. ${readableError(e)}") }
@@ -591,11 +717,21 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     }
     fun saveSettings(value: ExplorerSettings) { viewModelScope.launch { graph.settings.save(value) } }
     fun refreshPlaces() { viewModelScope.launch { places.value = graph.dao.savedValues("favorite:%") + graph.dao.savedValues("recent:%", 12) } }
+    fun isFavorite(location: StorageLocation?) = location != null && places.value.any { it.key == "favorite:${location.key}" }
+    /** Drops a favorite or a recent location from the home screen; the folder itself is untouched. */
+    fun forgetPlace(key: String) {
+        viewModelScope.launch {
+            graph.dao.removeSaved(key)
+            refreshPlaces()
+            inform(if (key.startsWith("favorite:")) "즐겨찾기에서 뺐습니다." else "최근 위치에서 지웠습니다.")
+        }
+    }
     fun favorite() {
         val location = state.value.location ?: return
         viewModelScope.launch {
             val key = "favorite:${location.key}"
-            if (graph.dao.saved(key) != null) graph.dao.removeSaved(key) else graph.dao.save(SavedValue(key, location.encode()))
+            if (graph.dao.saved(key) != null) { graph.dao.removeSaved(key); inform("즐겨찾기에서 뺐습니다.") }
+            else { graph.dao.save(SavedValue(key, location.encode())); inform("즐겨찾기에 추가했습니다.") }
             refreshPlaces()
         }
     }
@@ -623,11 +759,15 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         viewing = viewModelScope.launch {
             try {
                 val old = current.document ?: return@launch
-                val offset = if (forEdit) 0 else if (previous) textHistory.removeLastOrNull() ?: 0 else (old.start + old.bytes.size).also { textHistory.add(old.start) }
+                // History changes only once the chunk is shown, so a failed or cancelled read leaves '이전' where it was.
+                val offset = if (forEdit) 0 else if (previous) textHistory.lastOrNull() ?: 0 else old.start + old.bytes.size
                 val maximum = if (forEdit) TextDocument.EDIT_LIMIT else TextDocument.CHUNK
                 val doc = TextDocument.read(provider(current.entry.location.sourceId), current.entry, maximum, current.cp949, offset, old.revision, old.charset.name())
                 val decoded = withContext(Dispatchers.Default) { doc.decode() }
-                if (generation == viewGeneration) mutableState.update { it.copy(preview = current.copy(loading = false, document = doc, text = TextPreview(doc.bytes, !doc.complete), decodedText = decoded)) }
+                if (generation == viewGeneration) {
+                    mutableState.update { it.copy(preview = current.copy(loading = false, document = doc, text = TextPreview(doc.bytes, !doc.complete), decodedText = decoded)) }
+                    if (!forEdit) { if (previous) textHistory.removeLastOrNull() else textHistory.add(old.start) }
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { if (generation == viewGeneration) mutableState.update { it.copy(preview = current.copy(loading = false, error = readableError(e))) } }
         }
@@ -642,13 +782,16 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
             val destination = newName?.let { current.entry.location.parent()!!.child(it) } ?: current.entry.location
             graph.operations.enqueueText(bytes, destination, doc.revision, newName != null)
             TransferScheduler.schedule(getApplication(), !isLocalSource(destination.sourceId))
-            notice("저장 작업을 추가했습니다. ‘작업’에서 결과를 확인하세요.")
+            inform("저장 작업을 추가했습니다. ‘작업’에서 결과를 확인할 수 있습니다.")
             closePreview()
         } catch (e: CancellationException) { throw e }
         catch (e: java.nio.charset.CharacterCodingException) { notice("현재 인코딩으로 저장할 수 없는 문자가 있습니다. UTF-8 저장을 선택해 주세요.") }
         catch (e: Exception) { notice(e.message ?: "저장할 수 없습니다.") } }
     }
-    fun draft(value: String?) { mutableState.update { it.copy(preview = it.preview?.copy(draft = value)) } }
+    /** Keeps the editor's unsaved text with the preview of [entryId]; a late push for a file no longer shown is dropped. */
+    fun draft(value: String?, entryId: String) {
+        mutableState.update { state -> state.preview?.takeIf { it.entry.id == entryId && it.draft !== value }?.let { state.copy(preview = it.copy(draft = value)) } ?: state }
+    }
     fun archiveSelection(value: Set<String>) { mutableState.update { it.copy(preview = it.preview?.copy(archiveSelected = value)) } }
     fun archivePage(value: String?) { mutableState.update { it.copy(preview = it.preview?.copy(archiveCurrent = value)) } }
     suspend fun textUnchanged(): Boolean {
@@ -666,7 +809,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     fun copyPaths(entries: List<FileEntry> = selection()) {
         if (entries.isEmpty()) return
         copyText("경로", entries.joinToString("\n", transform = ::pathText))
-        notice(if (entries.size == 1) "경로를 복사했어요." else "경로 ${entries.size}개를 복사했어요.")
+        inform(if (entries.size == 1) "경로를 복사했습니다." else "경로 ${entries.size}개를 복사했습니다.")
     }
     fun copyText(label: String, text: String) {
         getApplication<Application>().getSystemService(android.content.ClipboardManager::class.java)
@@ -677,7 +820,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     fun newFile(name: String) {
         val folder = state.value.location ?: return
         runCatching { requireFileName(name) }.onFailure { notice(it.message); return }
-        if (state.value.entries.any { it.name.equals(name, ignoreCase = true) }) { notice("같은 이름의 항목이 있어요."); return }
+        if (state.value.entries.any { it.name.equals(name, ignoreCase = true) }) { notice("같은 이름의 항목이 이미 있습니다."); return }
         enqueue("NEWFILE", emptyList(), folder.child(name))
     }
     fun renamePlan(template: String, find: String, replace: String, start: Int): RenamePlan =
@@ -687,26 +830,253 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         val names = JSONObject().apply { plan.renames.forEach { put(it.entry.location.encode(), it.name) } }
         enqueue("RENAME", plan.renames.map { it.entry.location }, extra = JSONObject().put("names", names))
     }
+    /** Shares the selected files. Server files are fetched first under the same cancellable progress dialog as "open with". */
     fun shareSelected() {
         val selected = selection().filterNot { it.isDirectory }
-        viewModelScope.launch {
+        if (selected.isEmpty()) return
+        selected.firstOrNull { it.accessError != null }?.let { notice(it.accessError); return }
+        handing?.cancel()
+        val generation = ++handoffGeneration
+        val remote = selected.any { !isDeviceSource(it.location.sourceId) }
+        val sizes = selected.map { it.size }
+        val total = if (sizes.all { it != null }) sizes.sumOf { it ?: 0L } else null
+        val label = selected.singleOrNull()?.name ?: "${selected.first().name} 외 ${selected.size - 1}개"
+        if (remote) mutableState.update { it.copy(handoff = Handoff(label, total = total, title = "공유 준비")) }
+        handing = viewModelScope.launch {
+            val leases = mutableListOf<ContentCache.Lease>()
             try {
-                sharing.forEach { it.close() }; sharing.clear()
                 val context = getApplication<Application>()
                 val uris = ArrayList<android.net.Uri>()
+                var done = 0L; var lastProgress = 0L
                 for (entry in selected) {
-                    val lease = graph.cache.full(provider(entry.location.sourceId), entry)
-                    sharing += lease
+                    val lease = graph.cache.full(provider(entry.location.sourceId), entry) { bytes, _ ->
+                        val now = System.nanoTime()
+                        if (remote && now - lastProgress >= 100_000_000) {
+                            lastProgress = now
+                            mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = done + bytes)) else it }
+                        }
+                    }
+                    leases += lease
+                    done += lease.file.length()
                     uris += androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", lease.file, entry.name)
                 }
-                if (uris.isEmpty()) return@launch
-                val intent = android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).setType("*/*").putParcelableArrayListExtra(android.content.Intent.EXTRA_STREAM, uris).addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (generation != handoffGeneration) return@launch
+                // The previous share's copies stay pinned until now, in case its receiver was still reading them.
+                sharing.forEach { it.close() }; sharing.clear(); sharing += leases; leases.clear()
+                val type = MimeTypes.common(selected.map { MimeTypes.forName(it.name) })
+                val intent = if (uris.size == 1) android.content.Intent(android.content.Intent.ACTION_SEND).setType(type).putExtra(android.content.Intent.EXTRA_STREAM, uris.single())
+                    else android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).setType(type).putParcelableArrayListExtra(android.content.Intent.EXTRA_STREAM, uris)
+                intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 intent.clipData = android.content.ClipData.newUri(context.contentResolver, "선택한 파일", uris.first()).apply { uris.drop(1).forEach { addItem(android.content.ClipData.Item(it)) } }
-                context.startActivity(android.content.Intent.createChooser(intent, "파일 공유").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                // Gotgan's own "save to Gotgan" target refuses its own files, so it is not offered here.
+                val chooser = android.content.Intent.createChooser(intent, "파일 공유").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(android.content.Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(android.content.ComponentName(context, com.quickfiles.app.MainActivity::class.java)))
+                context.startActivity(chooser)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { DiagnosticLog.record("HANDOFF", "share", e); notice(readableError(e)) }
+            finally {
+                leases.forEach { it.close() }
+                if (generation == handoffGeneration) mutableState.update { it.copy(handoff = null) }
+            }
+        }
+    }
+    val backups = graph.backups.rules
+    private fun syncBackups() = com.quickfiles.app.operations.BackupScheduler.sync(getApplication(), graph.backups.rules.value)
+    /** Mirrors a phone folder into a server folder on Wi-Fi from now on, starting with a first pass now. */
+    fun addBackup(source: StorageLocation, destination: StorageLocation) {
+        viewModelScope.launch {
+            try {
+                if (graph.backups.rules.value.any { it.source == source && it.destination == destination }) { notice("이미 같은 자동 백업이 있습니다."); return@launch }
+                val rule = com.quickfiles.app.operations.BackupRule(source = source, destination = destination)
+                graph.backups.save(rule); syncBackups()
+                backupNow(rule)
+                inform("‘${source.path.substringAfterLast('/')}’ 폴더를 와이파이에서 자동 백업합니다.")
+            } catch (e: CancellationException) { throw e }
+            catch (e: IllegalArgumentException) { notice(e.message ?: "자동 백업을 만들 수 없습니다.") }
+            catch (e: Exception) { notice(readableError(e)) }
+        }
+    }
+    fun setBackupEnabled(rule: com.quickfiles.app.operations.BackupRule, enabled: Boolean) {
+        viewModelScope.launch { graph.backups.save(rule.copy(enabled = enabled)); syncBackups() }
+    }
+    fun removeBackup(rule: com.quickfiles.app.operations.BackupRule) {
+        viewModelScope.launch { graph.backups.remove(rule.id); syncBackups(); inform("자동 백업을 삭제했습니다. 이미 올린 파일은 서버에 남아 있습니다.") }
+    }
+    /** Runs one pass now, whatever the network; the scheduled passes still wait for Wi-Fi. */
+    fun backupNow(rule: com.quickfiles.app.operations.BackupRule) {
+        viewModelScope.launch {
+            try {
+                graph.ready.await()
+                val current = graph.backups.rules.value.firstOrNull { it.id == rule.id } ?: rule
+                if (graph.backups.run(graph.operations, current) == null) { inform("이전 백업이 아직 진행 중입니다."); return@launch }
+                TransferScheduler.schedule(getApplication(), true)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { notice(readableError(e)) }
         }
     }
+    /** Server files kept on the phone, by server location key. */
+    val kept = graph.repository.offline.kept
+    /** The server location a file stands for: itself, or the original of a kept copy. */
+    fun origin(entry: FileEntry): StorageLocation? = if (entry.location.sourceId == OFFLINE_SOURCE) graph.repository.offline.byLocation(entry.location)?.origin
+        else entry.location.takeUnless { isDeviceSource(it.sourceId) }
+    /** Downloads server files to keep on the phone, under the same cancellable progress dialog as "open with". */
+    fun keepOffline(entries: List<FileEntry> = selection()) {
+        val files = entries.filter { !it.isDirectory && !isDeviceSource(it.location.sourceId) }
+        if (files.isEmpty()) return
+        files.firstOrNull { it.accessError != null }?.let { notice(it.accessError); return }
+        handing?.cancel()
+        val generation = ++handoffGeneration
+        val sizes = files.map { it.size }
+        val total = if (sizes.all { it != null }) sizes.sumOf { it ?: 0L } else null
+        val label = files.singleOrNull()?.name ?: "${files.first().name} 외 ${files.size - 1}개"
+        mutableState.update { it.copy(handoff = Handoff(label, total = total, title = "기기에 보관")) }
+        handing = viewModelScope.launch {
+            try {
+                var done = 0L; var lastProgress = 0L
+                for (entry in files) {
+                    val kept = graph.repository.offline.keep(provider(entry.location.sourceId), entry) { bytes, _ ->
+                        val now = System.nanoTime()
+                        if (now - lastProgress >= 100_000_000) {
+                            lastProgress = now
+                            mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = done + bytes)) else it }
+                        }
+                    }
+                    done += kept.file.length()
+                }
+                clearSelection()
+                inform(if (files.size == 1) "‘${files.single().name}’을 기기에 보관했습니다. 연결 없이도 열 수 있습니다." else "${files.size}개 파일을 기기에 보관했습니다.")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { DiagnosticLog.record("OFFLINE", "keep", e); notice(readableError(e)) }
+            finally { if (generation == handoffGeneration) mutableState.update { it.copy(handoff = null) } }
+        }
+    }
+    /** Removes kept copies of the given files (server files or the kept copies themselves); the server files stay. */
+    fun forgetOffline(entries: List<FileEntry> = selection()) {
+        val origins = entries.mapNotNull(::origin).filter { graph.repository.offline.copyOf(it) != null }
+        if (origins.isEmpty()) return
+        viewModelScope.launch {
+            graph.repository.offline.remove(origins)
+            clearSelection()
+            inform(if (origins.size == 1) "기기 보관을 해제했습니다." else "${origins.size}개 파일의 기기 보관을 해제했습니다.")
+            state.value.location?.takeIf { it.sourceId == OFFLINE_SOURCE }?.let { navigate(it, refresh = true) }
+        }
+    }
+    val vault get() = graph.repository.vault
+    /** Set by the Activity: shows the fingerprint / screen-lock prompt and runs the callback once the user passes it. */
+    var unlocker: ((onPassed: () -> Unit) -> Unit)? = null
+    private var unlocking: Job? = null
+
+    /** Runs [block] with the vault unlocked, asking the user to prove who they are first if it is locked. */
+    private fun withVault(block: suspend () -> Unit) {
+        if (vault.isUnlocked) { viewModelScope.launch { block() }; return }
+        val ask = unlocker ?: run { notice("잠금 보관함은 곳간 화면에서만 열 수 있습니다."); return }
+        ask {
+            unlocking?.cancel()
+            unlocking = viewModelScope.launch {
+                try { vault.unlock() } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { DiagnosticLog.record("VAULT", "unlock", e); notice(readableError(e)); return@launch }
+                block()
+            }
+        }
+    }
+    /** Opens the vault, asking for the fingerprint or screen lock when it is locked. */
+    fun openVault(location: StorageLocation = StorageLocation(VAULT_SOURCE)) = withVault { navigate(location) }
+    fun lockVault() { vault.lock() }
+
+    /** Shows a vault operation under the cancellable progress dialog and returns its job. */
+    private fun vaultTask(title: String, files: List<FileEntry>, work: suspend (report: (Long) -> Unit) -> Unit) {
+        handing?.cancel()
+        val generation = ++handoffGeneration
+        val sizes = files.map { it.size }
+        val total = if (sizes.all { it != null }) sizes.sumOf { it ?: 0L } else null
+        val label = files.singleOrNull()?.name ?: "${files.first().name} 외 ${files.size - 1}개"
+        mutableState.update { it.copy(handoff = Handoff(label, total = total, title = title)) }
+        handing = viewModelScope.launch {
+            var lastProgress = 0L
+            try {
+                work { bytes ->
+                    val now = System.nanoTime()
+                    if (now - lastProgress >= 100_000_000) {
+                        lastProgress = now
+                        mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = bytes)) else it }
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { DiagnosticLog.record("VAULT", title, e); notice(readableError(e)) }
+            finally {
+                if (generation == handoffGeneration) mutableState.update { it.copy(handoff = null) }
+                state.value.location?.let { navigate(it, refresh = true) }
+            }
+        }
+    }
+
+    /**
+     * Encrypts phone files into the vault, then deletes each original. An original is removed only after its
+     * encrypted copy has been read back and verified, and only if it has not changed since it was listed.
+     */
+    fun moveToVault(entries: List<FileEntry> = selection()) {
+        val files = entries.filter { !it.isDirectory && isLocalSource(it.location.sourceId) && it.accessError == null }
+        if (files.isEmpty()) return
+        withVault {
+            vaultTask("잠금 보관함으로 이동", files) { report ->
+                var done = 0L; var moved = 0
+                for (entry in files) {
+                    val source = provider(entry.location.sourceId) as? WritableStorageProvider
+                        ?: throw StorageException(StorageError.UNSUPPORTED, "이 위치의 파일은 옮길 수 없습니다.")
+                    val item = vault.add(source, entry) { report(done + it) }
+                    try { source.delete(entry.location, entry.revision) }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: Exception) {
+                        throw StorageException(StorageError.CONFLICT, "‘${entry.name}’을 보관함에 넣었지만 원본을 지우지 못했습니다. 원본을 확인해 주세요. (${readableError(e)})", e)
+                    }
+                    done += item.size; moved++
+                }
+                clearSelection()
+                inform(if (moved == 1) "‘${files.single().name}’을 잠금 보관함으로 옮겼습니다." else "${moved}개 파일을 잠금 보관함으로 옮겼습니다.")
+            }
+        }
+    }
+
+    /** Decrypts vault files back to their original folder (or Download when it is gone) and removes them from the vault. */
+    fun takeOutOfVault(entries: List<FileEntry> = selection()) {
+        val files = entries.filter { it.location.sourceId == VAULT_SOURCE && !it.isDirectory }
+        if (files.isEmpty()) return
+        withVault {
+            vaultTask("보관함에서 꺼내기", files) { report ->
+                var done = 0L; val places = mutableSetOf<String>()
+                val phone = provider(LOCAL_SOURCE) as WritableStorageProvider
+                for (entry in files) {
+                    val item = vault.item(entry.location) ?: throw StorageException(StorageError.NOT_FOUND, "보관함에서 ‘${entry.name}’을 찾을 수 없습니다.")
+                    val origin = item.origin?.parent()?.takeIf { it.sourceId == LOCAL_SOURCE }
+                    val folder = origin?.takeIf { runCatching { phone.find(it)?.isDirectory == true }.getOrDefault(false) } ?: StorageLocation(LOCAL_SOURCE, Environment.DIRECTORY_DOWNLOADS)
+                    var target = folder.child(item.name)
+                    if (phone.find(target) != null) target = OperationEngine.uniqueName(phone, target)
+                    val plain = vault.open(item)
+                    phone.put(target, plain.length(), { plain.inputStream() }, createOnly = true) { report(done + it) }
+                    vault.delete(listOf(item))
+                    done += item.size; places += folder.path.ifEmpty { "휴대폰 저장소" }
+                }
+                clearSelection()
+                inform("${if (files.size == 1) "‘${files.single().name}’을" else "${files.size}개 파일을"} ${places.singleOrNull()?.let { "‘$it’ 폴더로" } ?: "원래 폴더로"} 꺼냈습니다.")
+            }
+        }
+    }
+
+    /** Deletes vault files for good; there is no trash for them. */
+    fun deleteFromVault(entries: List<FileEntry> = selection()) {
+        val files = entries.filter { it.location.sourceId == VAULT_SOURCE }
+        if (files.isEmpty()) return
+        withVault {
+            try {
+                vault.delete(files.mapNotNull { vault.item(it.location) })
+                clearSelection()
+                inform(if (files.size == 1) "‘${files.single().name}’을 영구 삭제했습니다." else "${files.size}개 파일을 영구 삭제했습니다.")
+                state.value.location?.let { navigate(it, refresh = true) }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { notice(readableError(e)) }
+        }
+    }
+
     /**
      * Opens one file in another app through ACTION_VIEW. Remote files are fetched into the cache first;
      * the lease stays pinned until the next hand-off so the receiving app can keep reading it.
@@ -757,15 +1127,22 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                 val context = getApplication<Application>()
                 val uris = ArrayList<android.net.Uri>()
                 var done = 0L
+                var lastProgress = 0L
                 for (entry in files) {
-                    val lease = graph.cache.full(provider(entry.location.sourceId), entry) { bytes, _ ->
-                        mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = done + bytes)) else it }
+                    val lease = graph.cache.full(provider(entry.location.sourceId), entry) { bytes, total ->
+                        // Same 100 ms pace as the preview's progress; every 128 KiB would recompose the workspace thousands of times.
+                        val now = System.nanoTime()
+                        if (now - lastProgress >= 100_000_000 || bytes == total) {
+                            lastProgress = now
+                            mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = done + bytes)) else it }
+                        }
                     }
                     graph.keepPicked(lease)
                     done += lease.file.length()
                     uris += androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", lease.file, entry.name)
                 }
-                if (generation == handoffGeneration) request.deliver(uris)
+                // The Activity that asked may have been recreated (rotation) while files downloaded; answer through the current one.
+                if (generation == handoffGeneration) picker?.deliver(uris)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { DiagnosticLog.record("HANDOFF", "pick", e); notice(readableError(e)) }
             finally { if (generation == handoffGeneration) mutableState.update { it.copy(handoff = null) } }
@@ -833,7 +1210,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         analysis.value = AnalysisState(location)
         analyzing = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val local = isLocalSource(location.sourceId) || location.sourceId == INBOX_SOURCE
+                val local = isDeviceSource(location.sourceId)
                 val report = StorageAnalyzer(isManagedName = OperationEngine::isManagedName)
                     .analyze(provider(location.sourceId), location, settings.value.showHidden, findDuplicates = local) { p ->
                         analysis.update { if (it?.root == location) it.copy(progress = p) else it }

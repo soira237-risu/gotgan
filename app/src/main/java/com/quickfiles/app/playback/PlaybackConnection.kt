@@ -34,7 +34,11 @@ class PlaybackConnection(private val context: Context) {
     private var applyingTracks = false
     private val lock = Mutex()
     var controller: MediaController? = null; private set
+    /** Releases an idle controller so the playback service is no longer bound once nothing is left to play. */
+    private val idleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var idleRelease: Job? = null
     suspend fun connect(): MediaController = withContext(Dispatchers.Main) { lock.withLock {
+        idleRelease?.cancel(); idleRelease = null
         controller ?: run {
             val future = MediaController.Builder(context, SessionToken(context, ComponentName(context, PlaybackService::class.java))).buildAsync()
             val result = withContext(Dispatchers.IO) { future.get() }
@@ -91,6 +95,17 @@ class PlaybackConnection(private val context: Context) {
             if (detail.seekable) player.seekTo(seekTarget(player.currentPosition, deltaMs, detail.duration))
         }
     }
+    /** Absolute seek for the quick controls; like [seekBy] it never changes playWhenReady. */
+    fun seekTo(positionMs: Long) {
+        controller?.let { player ->
+            val detail = details.value
+            if (detail.seekable) player.seekTo(positionMs.coerceIn(0L, detail.duration.coerceAtLeast(0L)))
+        }
+    }
+    fun previous() { controller?.takeIf { details.value.previous }?.seekToPreviousMediaItem() }
+    fun next() { controller?.takeIf { details.value.next }?.seekToNextMediaItem() }
+    /** Current position of the connected player, or 0 while nothing is connected. */
+    fun position(): Long = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
 
     suspend fun setAudioOnly(enabled: Boolean): Boolean = send(PlaybackCommands.run { if (enabled) audioOnly else showVideo })
     suspend fun setSleepTimerMinutes(minutes: Int): Boolean =
@@ -200,5 +215,15 @@ class PlaybackConnection(private val context: Context) {
         options.reset()
         details.value = PlaybackDetails()
         state.value = PlaybackState()
+        // Kept a while so a quick "play another" reuses the connection; after that the service may stop.
+        idleRelease?.cancel()
+        idleRelease = idleScope.launch {
+            delay(IDLE_RELEASE_MS)
+            lock.withLock {
+                val idle = controller?.takeIf { it.mediaItemCount == 0 && !it.playWhenReady } ?: return@withLock
+                controller = null; idle.release()
+            }
+        }
     }
+    private companion object { const val IDLE_RELEASE_MS = 30_000L }
 }

@@ -24,10 +24,20 @@ import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Base64
 
-/** Server keys Gotgan has accepted, by `host` or `[host]:port`. The first key a server presents is trusted; a different one later is refused. */
+/**
+ * Server keys the user has accepted, by `host` or `[host]:port`. A server with no accepted key is never sent the
+ * password: the connection stops with [UnverifiedHostKeyException] until the user confirms its fingerprint.
+ * A different key later is refused.
+ */
 interface HostKeys {
     suspend fun known(host: String): String?
     suspend fun trust(host: String, key: String)
+}
+
+/** The server presented a key the user has not accepted yet. The connection stopped before signing in. */
+class UnverifiedHostKeyException(val host: String, val key: String, cause: Throwable? = null) : StorageException(StorageError.TLS,
+    "처음 연결하는 서버입니다. 서버 연결 수정에서 ‘연결 확인’을 눌러 서버 키(${hostKeyFingerprint(key)})를 확인해 주세요.", cause) {
+    val fingerprint: String get() = hostKeyFingerprint(key)
 }
 
 /** OpenSSH-style `SHA256:…` fingerprint of a base64 key blob. */
@@ -49,8 +59,6 @@ class SftpProvider(
     @Volatile private var session: Session? = null
     @Volatile private var base: String = "/"
     private val idle = ArrayDeque<ChannelSftp>()
-    /** Fingerprint of a server key trusted for the first time while connecting, so a connection check can show it. */
-    @Volatile var newlyTrustedKey: String? = null; private set
 
     override suspend fun list(location: StorageLocation): List<FileEntry> = sftp { channel ->
         val path = path(location)
@@ -59,13 +67,14 @@ class SftpProvider(
         channel.ls(quote(path)).filter { it.filename != "." && it.filename != ".." && it.filename.none { c -> c == '/' || c == '\u0000' } }.map { item ->
             val child = location.child(item.filename)
             val resolved = if (item.attrs.isLink) runCatching { channel.stat(quote("$path/${item.filename}")) }.getOrNull() else item.attrs
-            if (resolved == null) FileEntry(child, item.filename, false, accessError = "연결 대상을 찾을 수 없는 링크입니다.")
-            else entry(child, item.filename, resolved)
+            if (resolved == null) FileEntry(child, item.filename, false, accessError = "연결 대상을 찾을 수 없는 링크입니다.", isLink = true)
+            else entry(child, item.filename, resolved, item.attrs.isLink)
         }
     }
 
     override suspend fun stat(location: StorageLocation): FileEntry = sftp { channel ->
-        entry(location, location.path.substringAfterLast('/').ifEmpty { address.segments.lastOrNull() ?: address.host }, channel.stat(quote(path(location))))
+        val (attrs, link) = attributes(channel, path(location))
+        entry(location, location.path.substringAfterLast('/').ifEmpty { address.segments.lastOrNull() ?: address.host }, attrs, link)
     }
 
     override suspend fun openRead(location: StorageLocation): ReadHandle = openRead(location, 0, null)
@@ -123,9 +132,10 @@ class SftpProvider(
 
     override suspend fun delete(location: StorageLocation, expected: Revision?) = sftp<Unit> { channel ->
         require(location.path.isNotEmpty())
-        val attrs = verify(channel, location, expected)
+        val (attrs, link) = verify(channel, location, expected)
         // Deliberately non-recursive, like the phone provider: the engine removes each child itself.
-        if (attrs.isDir) channel.rmdir(quote(path(location))) else channel.rm(quote(path(location)))
+        // A link is removed as a link, never through its target, even when the target is a folder.
+        if (attrs.isDir && !link) channel.rmdir(quote(path(location))) else channel.rm(quote(path(location)))
     }
 
     override suspend fun availableBytes(location: StorageLocation): Long? = runCatching {
@@ -137,19 +147,30 @@ class SftpProvider(
         session?.disconnect(); session = null
     }
 
-    private fun verify(channel: ChannelSftp, location: StorageLocation, expected: Revision?): SftpATTRS {
-        val attrs = channel.stat(quote(path(location)))
-        if (expected != null && !expected.matches(entry(location, "", attrs).revision)) throw StorageException(StorageError.CONFLICT, "작업 시작 후 파일이 변경되었습니다.")
-        return attrs
+    private fun verify(channel: ChannelSftp, location: StorageLocation, expected: Revision?): Pair<SftpATTRS, Boolean> {
+        val (attrs, link) = attributes(channel, path(location))
+        if (expected != null && !expected.matches(entry(location, "", attrs, link).revision)) throw StorageException(StorageError.CONFLICT, "작업 시작 후 파일이 변경되었습니다.")
+        return attrs to link
+    }
+
+    /**
+     * The item's own attributes from `lstat`, so a link is known as a link. A link reports its target's
+     * attributes (what `stat` gives) for display and revisions; a dangling link reports its own, as a file.
+     */
+    private fun attributes(channel: ChannelSftp, path: String): Pair<SftpATTRS, Boolean> {
+        val own = channel.lstat(quote(path))
+        if (!own.isLink) return own to false
+        val target = try { channel.stat(quote(path)) } catch (e: SftpException) { if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) own else throw e }
+        return target to true
     }
 
     private fun exists(channel: ChannelSftp, path: String) = try { channel.lstat(quote(path)); true }
         catch (e: SftpException) { if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) false else throw e }
 
-    private fun entry(location: StorageLocation, name: String, attrs: SftpATTRS): FileEntry {
+    private fun entry(location: StorageLocation, name: String, attrs: SftpATTRS, link: Boolean = false): FileEntry {
         val modified = attrs.mTime.toLong() * 1000
         val size = if (attrs.isDir) null else attrs.size
-        return FileEntry(location, name, attrs.isDir, size, modified, etag = "\"sftp-${attrs.size}-${attrs.mTime}\"")
+        return FileEntry(location, name, attrs.isDir, size, modified, etag = "\"sftp-${attrs.size}-${attrs.mTime}\"", isLink = link)
     }
 
     private fun path(location: StorageLocation): String = if (location.path.isEmpty()) base else base.trimEnd('/') + "/" + location.path
@@ -198,7 +219,8 @@ class SftpProvider(
         jsch.hostKeyRepository = object : HostKeyRepository {
             override fun check(h: String?, key: ByteArray): Int {
                 val encoded = Base64.getEncoder().encodeToString(key); presented = encoded
-                return if (known == null || known == encoded) HostKeyRepository.OK else HostKeyRepository.CHANGED
+                // An unknown key is not trusted on sight: with StrictHostKeyChecking=yes JSch then stops before authentication.
+                return when (known) { null -> HostKeyRepository.NOT_INCLUDED; encoded -> HostKeyRepository.OK; else -> HostKeyRepository.CHANGED }
             }
             override fun add(hostkey: HostKey?, ui: UserInfo?) {}
             override fun remove(host: String?, type: String?) {}
@@ -221,11 +243,11 @@ class SftpProvider(
             runInterruptible(Dispatchers.IO) { created.connect(timeoutMillis) }
         } catch (e: JSchException) {
             created.disconnect()
+            if (known == null && presented != null) throw UnverifiedHostKeyException(host, presented!!, e)
             if (known != null && presented != null && presented != known) throw StorageException(StorageError.TLS,
                 "서버 키가 바뀌었습니다(${hostKeyFingerprint(presented!!)}). 서버를 교체한 것이 아니라면 연결하지 마세요. 맞다면 연결을 삭제하고 다시 추가해 주세요.", e)
             throw mapped(e)
         }
-        if (known == null) presented?.let { hostKeys.trust(host, it); newlyTrustedKey = hostKeyFingerprint(it) }
         base = if (address.segments.isEmpty()) runCatching {
             runInterruptible(Dispatchers.IO) { (created.openChannel("sftp") as ChannelSftp).run { connect(timeoutMillis); try { home } finally { disconnect() } } }
         }.getOrDefault("/") else "/" + address.segments.joinToString("/")

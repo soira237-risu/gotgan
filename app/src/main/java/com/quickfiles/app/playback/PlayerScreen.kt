@@ -42,8 +42,8 @@ import kotlinx.coroutines.launch
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
-internal fun PlayerScreen(connection: PlaybackConnection, pip: Boolean, activity: Activity, outputEnabled: Boolean, revealable: Boolean,
-    onBack: () -> Unit, onDismiss: () -> Unit, onPip: () -> Unit, onRotate: () -> Unit, onStop: () -> Unit, onView: (PlayerView) -> Unit) {
+internal fun PlayerScreen(connection: PlaybackConnection, pip: Boolean, activity: Activity, outputEnabled: Boolean, revealable: Boolean, minimizable: Boolean,
+    entrance: Int = 0, onBack: () -> Unit, onDismiss: () -> Unit, onPip: () -> Unit, onRotate: () -> Unit, onStop: () -> Unit, onView: (PlayerView) -> Unit) {
     var player by remember { mutableStateOf(connection.controller) }
     LaunchedEffect(connection) { player = connection.connect() }
     val state by connection.state.collectAsStateWithLifecycle()
@@ -57,6 +57,8 @@ internal fun PlayerScreen(connection: PlaybackConnection, pip: Boolean, activity
     val identity = detail.mediaId to session.sessionId
     var seeking by remember(identity) { mutableStateOf(false) }
     var preview by remember(identity) { mutableStateOf<SeekPreview?>(null) }
+    val clock = remember(identity) { PlaybackClock(player?.currentPosition ?: 0) }
+    LaunchedEffect(player, identity) { while (true) { player?.let { clock.sample(it.currentPosition) }; delay(250) } }
     var seekHint by remember { mutableStateOf("") }
     var audioOnlyLoading by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -78,8 +80,11 @@ internal fun PlayerScreen(connection: PlaybackConnection, pip: Boolean, activity
     LaunchedEffect(pip, locked, state.error, outputEnabled, detail.seekable) {
         if (pip || locked || state.error != null || !outputEnabled || !detail.seekable) { preview = null; seeking = false }
     }
-    LaunchedEffect(controls, state.playing, menu, exploring, locked, touchTick, seeking, preview) {
-        if (controls && state.playing && menu == null && !exploring && !locked && !seeking && preview == null) { delay(3000); controls = false }
+    // Only video hides its controls: there is a picture to uncover. Music has nothing behind
+    // the controls, so its playback bar stays on screen for as long as the player is open.
+    LaunchedEffect(state.video) { if (!state.video) controls = true }
+    LaunchedEffect(controls, state.playing, state.video, menu, exploring, locked, touchTick, seeking, preview) {
+        if (controls && state.video && state.playing && menu == null && !exploring && !locked && !seeking && preview == null) { delay(3000); controls = false }
     }
     LaunchedEffect(seekHint, touchTick) { if (seekHint.isNotEmpty()) { delay(700); seekHint = "" } }
     DisposableEffect(activity, controls, pip, locked, state.video, landscape) {
@@ -102,6 +107,7 @@ internal fun PlayerScreen(connection: PlaybackConnection, pip: Boolean, activity
         preview = null
         // seekTo leaves playWhenReady untouched: a paused drag must never start playback.
         connected.seekTo(clamped)
+        clock.committed(clamped)
         controls = true; touchTick++
     }
     fun seek(delta: Long) {
@@ -111,8 +117,11 @@ internal fun PlayerScreen(connection: PlaybackConnection, pip: Boolean, activity
         seekHint = if (delta < 0) "−10초" else "+10초"; touchTick++
     }
     // Music can be pulled down to reveal the folder underneath. Video keeps the opaque window
-    // its orientation requests need, and a locked or busy screen must not move.
-    PlayerDismissFrame(revealable && !state.video && !pip && !locked && menu == null, onDismiss) {
+    // its orientation requests need, so it shrinks away instead while playback continues in the
+    // mini player. A locked or busy screen must not move, and split screen keeps its own window.
+    val dismissTopPx = maxOf(gestureInsets.getTop(density).toFloat(), with(density) { 32.dp.toPx() })
+    PlayerDismissFrame(!pip && !locked && menu == null && (if (state.video) minimizable else revealable), onDismiss, entrance,
+        shrink = state.video, topExclusionPx = dismissTopPx) {
         AndroidView(factory = { PlayerView(it).apply {
             useController = false; setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
             setBackgroundColor(android.graphics.Color.BLACK); setShutterBackgroundColor(android.graphics.Color.BLACK)
@@ -141,7 +150,7 @@ internal fun PlayerScreen(connection: PlaybackConnection, pip: Boolean, activity
                 }, onPreview = { preview = it },
                 onCommit = { commitSeek(it.target, it.mediaId, it.sessionId) },
                 onCancel = { preview = null },
-                onTap = { controls = !controls; touchTick++ }, onDoubleTap = { seek(if (it) 10_000 else -10_000) })
+                onTap = { if (state.video) controls = !controls; touchTick++ }, onDoubleTap = { seek(if (it) 10_000 else -10_000) })
             if (state.error != null) {
                 Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp).background(Color.Black.copy(alpha = .86f), RoundedCornerShape(12.dp))
                     .verticalScroll(rememberScrollState()).padding(16.dp).testTag("player-error-panel"),
@@ -189,7 +198,7 @@ internal fun PlayerScreen(connection: PlaybackConnection, pip: Boolean, activity
                         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
                         .padding(horizontal = 16.dp).testTag("player-footer")) {
                         key(identity) {
-                            PlayerTimeline(player, detail, preview,
+                            PlayerTimeline(clock.position, detail, preview,
                                 onStart = { touchTick++ }, onCommit = { commitSeek(it) }, onSeeking = { seeking = it })
                         }
                         if (!detail.seekable && detail.duration > 0) Text("이 파일은 시간 이동을 지원하지 않습니다.", color = PlayerIvory, style = MaterialTheme.typography.bodySmall)
@@ -282,7 +291,7 @@ private fun AudioStage(title: String, modifier: Modifier = Modifier) {
 private fun PlayerButton(label: String, tag: String, modifier: Modifier = Modifier, enabled: Boolean = true, contentDescription: String? = null, action: () -> Unit) {
     val accessibility = if (contentDescription == null) Modifier else Modifier.semantics { this.contentDescription = contentDescription }
     TextButton(onClick = action, enabled = enabled, modifier = modifier.then(accessibility).heightIn(min = 48.dp).testTag(tag), shape = RoundedCornerShape(12.dp),
-        colors = ButtonDefaults.textButtonColors(contentColor = PlayerApricot, disabledContentColor = Color.Gray)) {
+        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.primary, disabledContentColor = Color.Gray)) {
         Text(label, maxLines = 1)
     }
 }

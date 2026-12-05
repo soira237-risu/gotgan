@@ -19,7 +19,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -47,6 +46,7 @@ import com.quickfiles.app.playback.PlayerActivity
 import com.quickfiles.app.storage.*
 import com.quickfiles.app.ui.theme.LocalBackdrop
 import com.quickfiles.app.ui.theme.LocalGlass
+import com.quickfiles.app.ui.theme.LocalThemeExtras
 import com.quickfiles.app.ui.theme.backdropBlur
 import com.quickfiles.app.ui.theme.backdropSource
 import com.quickfiles.app.ui.theme.glass
@@ -66,12 +66,13 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
     val context = LocalContext.current; val scope = rememberCoroutineScope()
     var command by rememberSaveable { mutableStateOf<String?>(null) }
     var selectionMenu by remember { mutableStateOf(false) }
-    val openPanel: (String) -> Unit = { if (it == "재생 중") context.startActivity(Intent(context, PlayerActivity::class.java)) else controller.panel(it) }
+    val openPanel: (String) -> Unit = { if (it == "재생 중") com.quickfiles.app.playback.openPlayer(context, music = !first.graph.playback.state.value.video) else controller.panel(it) }
     val previewOwner = workspace.viewerOwner?.takeIf { states[it].preview != null } ?: states.indexOfFirst { it.preview != null }.takeIf { it >= 0 }
     LaunchedEffect(firstState.preview?.entry?.id, secondState.preview?.entry?.id) { controller.viewer(previewOwner) }
     // A closed text, PDF or archive viewer stays on screen while it leaves, so the browser keeps its viewer layout until then.
     val leavingDocument = remember { LeavingDocument() }
     val viewerOwner = previewOwner ?: leavingDocument.owner
+    val leavingSheet = remember { LeavingSheet() }
     val panelDepth = remember { mutableFloatStateOf(0f) }
     val towardStart = if (LocalLayoutDirection.current == LayoutDirection.Rtl) 1f else -1f
     // While a full panel comes in, this screen steps back a quarter of its width and dims slightly.
@@ -127,10 +128,10 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                     val dock = DockModel(names[workspace.active] ?: "저장소", names[1 - workspace.active] ?: "저장소 선택", state.location == null,
                         canSearch = state.location != null && !state.searchOpen)
                     val actions = DockActions(home = { active.home() }, switchPanel = { controller.panel("폴더 전환") }, swap = { controller.activate(1 - workspace.active) },
-                        tasks = { controller.panel("작업 요약") }, search = { active.showSearch(true) }, player = { openPanel("재생 중") },
+                        tasks = { controller.panel("작업 요약") }, search = { active.showSearch(true) }, player = { if (player.video) openPanel("재생 중") else controller.panel("빠른 재생") },
                         toggle = { first.graph.playback.toggle() }, stop = { scope.launch { first.graph.playback.stop() } })
-                    val tasks by first.graph.dao.tasks().collectAsStateWithLifecycle(emptyList())
-                    val running = tasks.filter { it.state in setOf("RUNNING", "QUEUED", "PREPARING", "PAUSING", "CANCELLING") }
+                    // Remembered so recomposition keeps one query; it reads only the running tasks' progress, not every payload.
+                    val running by remember(first) { first.graph.dao.activeProgress() }.collectAsStateWithLifecycle(emptyList())
                     val total = running.sumOf { it.totalBytes.coerceAtLeast(0) }
                     val progress = if (running.isEmpty()) null else if (total > 0) running.sumOf { it.bytes }.toFloat() / total else 0f
                     // The dock keeps its place and changes shape: the area eases to the new size while the controls cross-fade.
@@ -166,6 +167,20 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                                                 DropdownMenuItem({ Text("다른 앱으로 열기") }, { selection.singleOrNull()?.let(active::openWith); selectionMenu = false }, enabled = selection.size == 1 && !selection.single().isDirectory)
                                                 DropdownMenuItem({ Text("공유") }, { active.shareSelected(); selectionMenu = false }, enabled = selection.none { it.isDirectory })
                                                 DropdownMenuItem({ Text("파일 정보") }, { command = "파일 정보"; selectionMenu = false }, enabled = selection.size == 1)
+                                                // Server files can be kept on the phone to open without a connection; kept ones can be let go.
+                                                val keptNow by active.kept.collectAsStateWithLifecycle()
+                                                val origins = selection.filter { !it.isDirectory }.map { active.origin(it) }
+                                                if (selection.none { it.isDirectory } && origins.isNotEmpty() && origins.all { it != null }) {
+                                                    if (origins.all { it!!.key in keptNow }) DropdownMenuItem({ Text("기기 보관 해제") }, { active.forgetOffline(selection); selectionMenu = false }, modifier = Modifier.testTag("menu-forget-offline"))
+                                                    else DropdownMenuItem({ Text("기기에 보관") }, { active.keepOffline(selection); selectionMenu = false }, enabled = selection.none { it.location.sourceId == OFFLINE_SOURCE }, modifier = Modifier.testTag("menu-keep-offline"))
+                                                }
+                                                // Phone files can be locked away; vault files can be taken out or deleted for good.
+                                                if (selection.isNotEmpty() && selection.all { !it.isDirectory && isLocalSource(it.location.sourceId) })
+                                                    DropdownMenuItem({ Text("잠금 보관함으로 이동") }, { command = "잠금 보관함으로 이동"; selectionMenu = false }, enabled = canModify, modifier = Modifier.testTag("menu-move-to-vault"))
+                                                if (selection.isNotEmpty() && selection.all { it.location.sourceId == VAULT_SOURCE }) {
+                                                    DropdownMenuItem({ Text("보관함에서 꺼내기") }, { active.takeOutOfVault(selection); selectionMenu = false }, modifier = Modifier.testTag("menu-take-out-vault"))
+                                                    DropdownMenuItem({ Text("영구 삭제") }, { command = "보관함에서 영구 삭제"; selectionMenu = false }, modifier = Modifier.testTag("menu-delete-vault"))
+                                                }
                                                 // One-tap transfer to each plugged-in drive's root; the destination sheet still confirms.
                                                 volumes.filter { !it.readOnly && selection.none { item -> item.location.sourceId == it.sourceId } }.forEach { volume ->
                                                     DropdownMenuItem({ Text("‘${volume.name}’으로 복사") }, { controller.prepare(PendingTransfer(workspace.active, selection.map { it.location }, false, StorageLocation(volume.sourceId))); selectionMenu = false })
@@ -194,12 +209,27 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                 }
                 }
             }
-            previewOwner?.let { owner -> states[owner].preview?.let { preview -> BackHandler(workspace.panel == null && !preview.entry.isImage) { models[owner].closePreview() }; if (preview.entry.isImage) PreviewScreen(preview, models[owner], backEnabled = workspace.panel == null) } }
-            DocumentPreviewTransition(previewOwner, previewOwner?.let { states[it].preview }, previewOwner?.let { models[it] }, leavingDocument)
+            previewOwner?.let { owner -> states[owner].preview?.let { preview -> if (preview.entry.isImage) PreviewScreen(preview, models[owner], backEnabled = workspace.panel == null) } }
+            DocumentPreviewTransition(previewOwner, previewOwner?.let { states[it].preview }, previewOwner?.let { models[it] }, leavingDocument, backEnabled = workspace.panel == null)
+            // Confirmations pass by above the dock (or the viewer's bottom edge) instead of asking for a tap.
+            val snackbars = remember { SnackbarHostState() }
+            states.forEachIndexed { index, folder -> folder.toast?.let { toast -> LaunchedEffect(index, toast.id) {
+                try { snackbars.showSnackbar(toast.message, withDismissAction = true) } finally { models[index].toastShown(toast.id) }
+            } } }
+            SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter).then(if (viewerOwner != null) Modifier.navigationBarsPadding().padding(bottom = 16.dp) else Modifier.padding(bottom = bottomInset - 16.dp))
+                .padding(horizontal = 16.dp).testTag("toast")) { data ->
+                Snackbar(data, shape = MaterialTheme.shapes.medium)
+            }
         }
         FileActions(state, active, command, { command = null })
         CompositionLocalProvider(LocalPanelDepth provides panelDepth) {
-        when (workspace.panel) {
+        // Sheets leave with their own motion even when state removes them (a finished transfer, a panel switched elsewhere):
+        // the last sheet stays composed, told it is no longer wanted, until its exit has played.
+        val liveSheet = workspace.panel?.takeIf { it in SHEET_PANELS && (it != "목적지" || workspace.pending != null) }
+        if (liveSheet != null) { leavingSheet.panel = liveSheet; workspace.pending?.let { leavingSheet.pending = it } }
+        leavingSheet.panel?.let { sheet -> key(sheet) {
+            CompositionLocalProvider(LocalSheetPresence provides SheetPresence(liveSheet == sheet) { if (leavingSheet.panel == sheet) leavingSheet.panel = null }) {
+            when (sheet) {
             "폴더 전환" -> WorkspaceSheet("폴더 전환", onDismissRequest = { controller.panel(null) }) {
                 Column(Modifier.fillMaxWidth().padding(16.dp).verticalScroll(rememberScrollState())) {
                     states.forEachIndexed { index, folder ->
@@ -219,15 +249,23 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                     }
                 }
             }
-            "목적지" -> workspace.pending?.let { pending -> DestinationPanel(pending, models[pending.owner], { controller.panel(null) }, { controller.panel("목적지 선택") }, controller::cancelPreparation, controller::policy) { policy ->
+            "목적지" -> (workspace.pending ?: leavingSheet.pending)?.let { pending -> DestinationPanel(pending, models[pending.owner], state.location?.takeIf { pending.canTarget(it) }, controller::destination, { controller.panel(null) }, { controller.panel("목적지 선택") }, controller::cancelPreparation, controller::policy) { policy ->
                 if (controller.state.value.pending?.submitting == false) {
                     controller.submitting(true)
                     if (pending.archiveEntries != null) models[pending.owner].enqueue("EXTRACT", pending.sources, pending.destination!!.child(pending.outputFolder), extra = org.json.JSONObject().put("entries", org.json.JSONArray(pending.archiveEntries)), onQueued = { controller.cancelPreparation() }, onFinished = { controller.submitting(false) })
                     else models[pending.owner].enqueue(if (pending.move) "MOVE" else "COPY", pending.sources, pending.destination, policy, onQueued = { controller.completePreparation() }, onFinished = { controller.submitting(false) })
                 }
             } }
-            "목적지 선택" -> workspace.pending?.let { pending -> DestinationPicker(models[pending.owner], pending.destination, { controller.panel("목적지") }, controller::destination) }
+            // Music opens quick controls from the mini player; video still goes straight to its picture.
+            "빠른 재생" -> QuickPlayerSheet(first.graph.playback, onDismiss = { controller.panel(null) }, onOpenPlayer = { openPanel("재생 중") },
+                onStop = { scope.launch { first.graph.playback.stop() } })
             "작업 요약" -> WorkspaceSheet("작업", onDismissRequest = { controller.panel(null) }) { TaskSummary(active) { controller.panel("작업") } }
+            }
+            }
+        } }
+        when (workspace.panel) {
+            "백업 위치" -> state.location?.let { folder -> DestinationPicker(active, null, { controller.panel(null) }) { destination -> active.addBackup(folder, destination); controller.panel(null) } }
+            "목적지 선택" -> workspace.pending?.let { pending -> DestinationPicker(models[pending.owner], pending.destination, { controller.panel("목적지") }, controller::destination) }
             "작업", "휴지통", "설정" -> FullPanel(workspace.panel!!, { controller.panel(null) }) { when (workspace.panel) { "작업" -> TasksPanel(active); "휴지통" -> TrashPanel(active); else -> SettingsPanel(active) } }
             "최근 파일" -> FullPanel("최근 파일", { controller.panel(null) }) { RecentFilesPanel(active) { controller.panel(null) } }
             "저장공간 분석" -> FullPanel("저장공간 분석", { active.closeAnalysis(); controller.panel(null) }) { StorageAnalysisPanel(active) { controller.panel(null) } }
@@ -274,7 +312,7 @@ internal fun FullPanel(title: String, close: () -> Unit, content: @Composable Co
     Dialog(onDismissRequest = ::dismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         // Edge to edge without the dialog dim, so the status bar shows the panel's own background.
         val view = androidx.compose.ui.platform.LocalView.current
-        val light = MaterialTheme.colorScheme.background.luminance() > .5f
+        val light = !LocalThemeExtras.current.dark
         SideEffect {
             (view.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window?.let { window ->
                 window.setWindowAnimations(0)
@@ -312,7 +350,7 @@ internal fun FullPanel(title: String, close: () -> Unit, content: @Composable Co
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DestinationPanel(pending: PendingTransfer, model: ExplorerViewModel, collapse: () -> Unit, choose: () -> Unit, cancel: () -> Unit, setPolicy: (ConflictPolicy) -> Unit, execute: (ConflictPolicy) -> Unit) {
+private fun DestinationPanel(pending: PendingTransfer, model: ExplorerViewModel, here: StorageLocation?, useHere: (StorageLocation) -> Unit, collapse: () -> Unit, choose: () -> Unit, cancel: () -> Unit, setPolicy: (ConflictPolicy) -> Unit, execute: (ConflictPolicy) -> Unit) {
     val policy = pending.policy
     var writable by remember(pending.destination) { mutableStateOf(false) }
     var error by remember(pending.destination) { mutableStateOf<String?>(null) }
@@ -321,6 +359,10 @@ private fun DestinationPanel(pending: PendingTransfer, model: ExplorerViewModel,
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(pending.destination?.let { "${model.sourceName(it.sourceId)} / ${it.path}" } ?: "저장소를 선택해 주세요")
             val leaveSheet = LocalSheetDismiss.current
+            // After folding the sheet away and browsing, the folder on screen is one tap away as the destination.
+            if (here != null) Button(shape = MaterialTheme.shapes.small, onClick = { useHere(here) }, enabled = !pending.submitting, modifier = Modifier.fillMaxWidth().testTag("destination-here")) {
+                Text("지금 보는 폴더로: ${here.path.substringAfterLast('/').ifEmpty { model.sourceName(here.sourceId) }}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { leaveSheet(choose) }, enabled = !pending.submitting) { Text("목적지 변경") }
             if (pending.archiveEntries != null) Text("새 폴더: ${pending.outputFolder}\n기존 파일은 덮어쓰지 않습니다.")
             else Text("같은 이름이 있을 때", style = MaterialTheme.typography.titleMedium)
@@ -375,6 +417,14 @@ private fun DestinationPicker(model: ExplorerViewModel, initial: StorageLocation
         }
         Button(shape = MaterialTheme.shapes.small, onClick = { location?.let(choose) }, enabled = location != null && writable && !loading && error == null, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) { Text("이 폴더 선택") }
     }
+}
+
+private val SHEET_PANELS = setOf("폴더 전환", "목적지", "작업 요약", "빠른 재생")
+
+/** The sheet on screen and the transfer it shows, kept while it plays its exit after state has moved on. */
+private class LeavingSheet {
+    var panel by mutableStateOf<String?>(null)
+    var pending by mutableStateOf<PendingTransfer?>(null)
 }
 
 private enum class DockMode { EXPANDED, COMPACT, SELECTING, HIDDEN }

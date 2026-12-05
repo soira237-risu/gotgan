@@ -22,14 +22,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.stateDescription
 import com.quickfiles.app.ui.theme.GlassLevel
 import com.quickfiles.app.ui.theme.LocalGlass
+import com.quickfiles.app.ui.theme.LocalThemeExtras
+import com.quickfiles.app.ui.theme.ThemeExtras
 import com.quickfiles.app.ui.theme.glass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -57,6 +59,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import com.quickfiles.app.ui.icons.Symbols
 
+private const val DRAFT_PUSH_MS = 300L
+
+/** PDF render width for a page shown [shownPx] wide: rounded up to a 360px step, between 360 and 1440. */
+internal fun pdfRenderWidth(shownPx: Float): Int = ((kotlin.math.ceil(shownPx / 360f).toInt()) * 360).coerceIn(360, 1440)
+
 @Composable
 internal fun TextDocumentView(preview: PreviewState, model: ExplorerViewModel) {
     val doc = preview.document ?: return
@@ -69,7 +76,11 @@ internal fun TextDocumentView(preview: PreviewState, model: ExplorerViewModel) {
     var discard by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var text by remember(preview.entry.id, doc) { mutableStateOf(preview.draft ?: preview.decodedText) }
-    LaunchedEffect(text, editing) { model.draft(if (editing) text else null) }
+    // The draft is kept in the model so it survives the viewer leaving composition. Pushing it on every key press
+    // recomposed the whole workspace behind the editor, so it is pushed after a pause in typing, and on leaving.
+    LaunchedEffect(text, editing) { if (editing) delay(DRAFT_PUSH_MS); model.draft(if (editing) text else null, preview.entry.id) }
+    val latestDraft by rememberUpdatedState(if (editing) text else null)
+    DisposableEffect(model, preview.entry.id) { val id = preview.entry.id; onDispose { model.draft(latestDraft, id) } }
     val lines by produceState<List<String>>(emptyList(), preview.decodedText, search) {
         value = withContext(Dispatchers.Default) { preview.decodedText.lineSequence().flatMap { if (it.length > 4096) it.chunked(4096).asSequence() else sequenceOf(it) }.filter { search.isEmpty() || it.contains(search, true) }.toList() }
     }
@@ -89,7 +100,7 @@ internal fun TextDocumentView(preview: PreviewState, model: ExplorerViewModel) {
             TextPaper.entries.forEach { paper ->
                 FilterChip(settings.textPaper == paper, { model.updateSettings { it.copy(textPaper = paper) } }, label = { Text(paper.label) },
                     shape = androidx.compose.foundation.shape.CircleShape, modifier = Modifier.testTag("text-paper-${paper.name.lowercase()}"),
-                    leadingIcon = if (paper == TextPaper.AUTO) null else ({ Box(Modifier.size(14.dp).background(paperColors(paper, Color.White, Color.Black).first, androidx.compose.foundation.shape.CircleShape)
+                    leadingIcon = if (paper == TextPaper.AUTO) null else ({ Box(Modifier.size(14.dp).background(paperColors(paper, Color.White, Color.Black, LocalThemeExtras.current).first, androidx.compose.foundation.shape.CircleShape)
                         .border(1.dp, MaterialTheme.colorScheme.outline, androidx.compose.foundation.shape.CircleShape)) }))
             }
         }
@@ -105,7 +116,7 @@ internal fun TextDocumentView(preview: PreviewState, model: ExplorerViewModel) {
         OutlinedTextField(search, { search = it }, placeholder = { Text("읽은 내용에서 검색") }, singleLine = true, shape = CircleShape, leadingIcon = { Icon(Symbols.Search, null) }, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics { contentDescription = "읽은 내용에서 검색" })
         if (search.isNotEmpty()) Text("일치하는 줄 ${lines.size}개", Modifier.padding(horizontal = 16.dp))
         val scroll = remember(preview.entry.id, preview.cp949, search, doc.start) { LazyListState() }
-        val (paperColor, body) = paperColors(settings.textPaper, MaterialTheme.colorScheme.background, MaterialTheme.colorScheme.onSurface)
+        val (paperColor, body) = paperColors(settings.textPaper, MaterialTheme.colorScheme.background, MaterialTheme.colorScheme.onSurface, LocalThemeExtras.current)
         LazyColumn(state = scroll, modifier = Modifier.weight(1f).fillMaxWidth().background(paperColor).testTag("text-preview").then(if (settings.wrapText) Modifier else Modifier.horizontalScroll(rememberScrollState())), contentPadding = PaddingValues(16.dp)) {
             items(lines.size) { index -> Text(lines[index].ifEmpty { " " }, color = body, fontFamily = FontFamily.Monospace, fontSize = settings.textSize.sp, softWrap = settings.wrapText) }
         }
@@ -131,10 +142,10 @@ internal fun TextDocumentView(preview: PreviewState, model: ExplorerViewModel) {
  * Paper and ink for text files. Dark papers lower body contrast slightly (86%) to reduce halation,
  * staying well above 4.5:1.
  */
-internal fun paperColors(paper: TextPaper, themeBackground: Color, themeInk: Color): Pair<Color, Color> = when (paper) {
-    TextPaper.AUTO -> themeBackground to if (themeBackground.luminance() < .5f) themeInk.copy(alpha = .86f) else themeInk
-    TextPaper.LIGHT -> Color(0xFFFAF9F5) to Color(0xFF30251F)
-    TextPaper.DARK -> Color(0xFF1B1714) to Color(0xFFF3E9DE).copy(alpha = .86f)
+internal fun paperColors(paper: TextPaper, themeBackground: Color, themeInk: Color, extras: ThemeExtras): Pair<Color, Color> = when (paper) {
+    TextPaper.AUTO -> themeBackground to if (extras.dark) themeInk.copy(alpha = .86f) else themeInk
+    TextPaper.LIGHT -> extras.lightPaper
+    TextPaper.DARK -> extras.darkPaper.let { (paper, ink) -> paper to ink.copy(alpha = .86f) }
     TextPaper.BLACK -> Color.Black to Color(0xFFF5F5F5).copy(alpha = .86f)
 }
 
@@ -153,7 +164,7 @@ internal fun PdfDocumentView(preview: PreviewState, model: ExplorerViewModel) {
     var scale by remember { mutableFloatStateOf(1f) }
     val scope = rememberCoroutineScope()
     // White pages glare in dark mode: default to dimmed pages there, with original and inverted options.
-    val dark = MaterialTheme.colorScheme.background.luminance() < .5f
+    val dark = LocalThemeExtras.current.dark
     var tone by rememberSaveable(dark) { mutableStateOf(if (dark) PageTone.DIM else PageTone.ORIGINAL) }
     LaunchedEffect(preview.entry.id) {
         val saved = model.graph.dao.saved("pdf:${preview.entry.id}")?.value?.toIntOrNull() ?: 0
@@ -171,15 +182,39 @@ internal fun PdfDocumentView(preview: PreviewState, model: ExplorerViewModel) {
         PillButton(tone.label, { tone = PageTone.entries[(tone.ordinal + 1) % PageTone.entries.size] },
             Modifier.testTag("pdf-page-tone").semantics { contentDescription = "페이지 밝기: ${tone.label}" }, icon = Symbols.Contrast)
     }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    // Two fingers zoom the pages (1x-3x); one finger still scrolls. The parent sees the gesture first so the list does not scroll mid-pinch.
+    BoxWithConstraints(Modifier.fillMaxSize().pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false)
+            do {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (event.changes.count { it.pressed } >= 2) {
+                    val zoom = event.calculateZoom()
+                    if (zoom != 1f) scale = (scale * zoom).coerceIn(1f, 3f)
+                    event.changes.forEach { it.consume() }
+                }
+            } while (event.changes.any { it.pressed })
+        }
+    }) {
     // Pages fit the screen width at 1x and stay centred; zooming widens them and scrolls sideways.
     val pageWidth = (maxWidth - 24.dp) * scale
+    // Pages are drawn as wide as they are shown, in 360px steps up to 1440px, so a pinch does not re-render every frame
+    // and a phone page costs about half the pixels of a fixed 1440px render.
+    val renderWidth = with(LocalDensity.current) { pdfRenderWidth(pageWidth.toPx()) }
+    // Height-to-width of pages drawn so far; an unseen page borrows the last one so the list does not jump when it arrives.
+    val ratios = remember(pdf) { mutableStateMapOf<Int, Float>() }
+    var typicalRatio by remember(pdf) { mutableFloatStateOf(1.414f) }
     LazyColumn(state = list, modifier = Modifier.fillMaxSize().testTag("pdf-pages"), verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(bottom = 24.dp)) {
         items(pdf.pages) { index ->
             var bitmap by remember(pdf, index) { mutableStateOf<android.graphics.Bitmap?>(null) }
             var error by remember { mutableStateOf<String?>(null) }
-            LaunchedEffect(pdf, index) { try { bitmap = pdf.render(index, 1440) } catch (e: CancellationException) { throw e } catch (e: Exception) { error = "페이지를 읽지 못했습니다. 파일 또는 연결을 확인해 주세요." } }
+            // A sharper copy replaces the shown one only once it is ready.
+            LaunchedEffect(pdf, index, renderWidth) {
+                if ((bitmap?.width ?: 0) >= renderWidth) return@LaunchedEffect
+                try { bitmap = pdf.render(index, renderWidth).also { ratios[index] = it.height.toFloat() / it.width; typicalRatio = it.height.toFloat() / it.width } }
+                catch (e: CancellationException) { throw e } catch (e: Exception) { error = "페이지를 읽지 못했습니다. 파일 또는 연결을 확인해 주세요." }
+            }
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
                 bitmap?.let { image ->
@@ -188,7 +223,9 @@ internal fun PdfDocumentView(preview: PreviewState, model: ExplorerViewModel) {
                             .clip(MaterialTheme.shapes.extraSmall).border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.extraSmall),
                             contentScale = ContentScale.FillBounds, colorFilter = tone.filter)
                     }
-                } ?: Box(Modifier.fillMaxWidth().height(480.dp)) { LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) }
+                } ?: Box(Modifier.fillMaxWidth().height(pageWidth * (ratios[index] ?: typicalRatio)), contentAlignment = Alignment.TopCenter) {
+                    if (error == null) LinearProgressIndicator(Modifier.width(pageWidth).padding(horizontal = 12.dp))
+                }
                 Text("${index + 1} / ${pdf.pages}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }

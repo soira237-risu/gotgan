@@ -12,6 +12,12 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.Paths
+import com.quickfiles.app.operations.FakeJournal
+import com.quickfiles.app.operations.OperationEngine
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** Runs the provider against a real SFTP server (Apache MINA SSHD) serving a temporary folder. */
 class SftpProviderTest {
@@ -23,16 +29,31 @@ class SftpProviderTest {
         override suspend fun trust(host: String, key: String) { keys.putIfAbsent(host, key) }
     }
 
+    /** Every password a test server was sent, so tests can check that an unverified server never gets one. */
+    private val passwordsSent = mutableListOf<String>()
+
     private fun server(root: File, keyFile: File, port: Int = 0): SshServer = SshServer.setUpDefaultServer().apply {
         this.port = port; host = "127.0.0.1"
         keyPairProvider = SimpleGeneratorHostKeyProvider(keyFile.toPath()).apply { algorithm = "EC" }
-        setPasswordAuthenticator { user, password, _ -> user == "dj" && password == "secret" }
+        setPasswordAuthenticator { user, password, _ -> synchronized(passwordsSent) { passwordsSent += password }; user == "dj" && password == "secret" }
         fileSystemFactory = VirtualFileSystemFactory(root.toPath())
         subsystemFactories = listOf(SftpSubsystemFactory())
         start()
     }.also { servers += it }
 
     @After fun stop() { servers.forEach { it.stop(true) } }
+
+    /** First connection: stops before signing in, and the user accepts the key it reports. */
+    private fun firstConnect(sftp: SftpProvider, keys: MemoryKeys, sourceId: String = "nas"): UnverifiedHostKeyException = runBlocking {
+        val sent = synchronized(passwordsSent) { passwordsSent.size }
+        val unverified = runCatching { sftp.list(StorageLocation(sourceId)) }.exceptionOrNull() as UnverifiedHostKeyException
+        assertEquals(StorageError.TLS, unverified.kind)
+        assertTrue(unverified.fingerprint.startsWith("SHA256:"))
+        assertTrue("an unknown server key must not be trusted on its own", keys.keys.isEmpty())
+        assertEquals("no password may reach a server whose key is unverified", sent, synchronized(passwordsSent) { passwordsSent.size })
+        keys.trust(unverified.host, unverified.key)
+        unverified
+    }
 
     @Test fun browsesReadsAndWritesLikeTheOtherProviders() = runBlocking {
         val root = temp.newFolder("srv"); File(root, "Music").mkdirs()
@@ -41,8 +62,10 @@ class SftpProviderTest {
         val keys = MemoryKeys()
         val sftp = SftpProvider("nas", "sftp://127.0.0.1:${server.port}/", "dj", "secret", keys)
         try {
+            val accepted = firstConnect(sftp, keys)
+            assertEquals("[127.0.0.1]:${server.port}", accepted.host)
             assertEquals(listOf("Music"), sftp.list(StorageLocation("nas")).map { it.name })
-            assertEquals(1, keys.keys.size); assertNotNull(sftp.newlyTrustedKey)
+            assertEquals(1, keys.keys.size)
             val song = sftp.list(StorageLocation("nas", "Music")).single()
             assertEquals("song*?.mp3", song.name); assertEquals(5000L, song.size)
             assertNotNull("SFTP revisions must allow verified edits", song.revision.strongEtag)
@@ -77,11 +100,57 @@ class SftpProviderTest {
         } finally { sftp.close() }
     }
 
+    @Test fun folderLinksAreNeverWalkedByEmptyTrashCopyOrZip() = runBlocking {
+        val root = temp.newFolder("links")
+        File(root, "docs").mkdirs(); File(root, "docs/keep.txt").writeText("must survive")
+        File(root, "photos").mkdirs(); File(root, "photos/a.jpg").writeText("photo")
+        // One link reaches outside the folder, one loops back up the tree.
+        Files.createSymbolicLink(File(root, "photos/backup").toPath(), Paths.get("../docs"))
+        Files.createSymbolicLink(File(root, "photos/up").toPath(), Paths.get(".."))
+        File(root, "copies").mkdirs()
+        val server = server(root, File(temp.root, "links.key"))
+        val keys = MemoryKeys()
+        val sftp = SftpProvider("nas", "sftp://127.0.0.1:${server.port}/", "dj", "secret", keys)
+        val journal = FakeJournal()
+        val engine = OperationEngine(journal, { sftp }, workRoot = temp.newFolder("work"), recordError = { _, _, _ -> })
+        try {
+            firstConnect(sftp, keys)
+            val listed = sftp.list(StorageLocation("nas", "photos")).associateBy { it.name }
+            assertTrue(listed.getValue("backup").isLinkedDirectory); assertTrue(listed.getValue("up").isLinkedDirectory)
+            assertFalse(listed.getValue("a.jpg").isLink)
+            assertTrue(sftp.stat(StorageLocation("nas", "photos/backup")).isLinkedDirectory)
+
+            // Copying the folder copies its own files and leaves the links out instead of looping.
+            val copy = engine.enqueue("COPY", listOf(StorageLocation("nas", "photos")), StorageLocation("nas", "copies"))
+            engine.drain()
+            assertEquals("photo", File(root, "copies/photos/a.jpg").readText())
+            assertFalse(File(root, "copies/photos/backup").exists()); assertFalse(File(root, "copies/photos/up").exists())
+            assertEquals("PARTIAL", journal.task(copy)!!.state)
+
+            val zip = engine.enqueue("ZIP", listOf(StorageLocation("nas", "photos")), StorageLocation("nas", "photos.zip"))
+            engine.drain()
+            assertEquals("COMPLETE", journal.task(zip)!!.state)
+            val names = java.util.zip.ZipFile(File(root, "photos.zip")).use { z -> z.entries().toList().map { it.name } }
+            assertEquals(listOf("photos/", "photos/a.jpg"), names.sorted())
+
+            // Emptying the trash removes the links themselves and nothing they point to.
+            engine.enqueue("TRASH", listOf(StorageLocation("nas", "photos"))); engine.drain()
+            val trash = journal.trashRows.values.single()
+            val purge = engine.enqueue("PURGE", extra = JSONObject().put("trashIds", JSONArray(listOf(trash.id))))
+            engine.drain()
+            assertEquals("COMPLETE", journal.task(purge)!!.state)
+            assertEquals("must survive", File(root, "docs/keep.txt").readText())
+            assertFalse(File(root, trash.directory).exists())
+            assertTrue(File(root, "copies/photos/a.jpg").exists())
+        } finally { sftp.close() }
+    }
+
     @Test fun refusesWrongPasswordAndChangedServerKey() = runBlocking {
         val root = temp.newFolder("srv")
         val first = server(root, File(temp.root, "a.key"))
         val keys = MemoryKeys()
         val wrong = SftpProvider("nas", "sftp://127.0.0.1:${first.port}/", "dj", "nope", keys)
+        firstConnect(wrong, keys)
         assertEquals(StorageError.AUTH, (runCatching { wrong.list(StorageLocation("nas")) }.exceptionOrNull() as StorageException).kind)
         wrong.close()
         SftpProvider("nas", "sftp://127.0.0.1:${first.port}/", "dj", "secret", keys).apply { list(StorageLocation("nas")); close() }
@@ -90,9 +159,12 @@ class SftpProviderTest {
         // Same address, different key: an impostor must not get the password.
         server(root, File(temp.root, "b.key"), port)
         val again = SftpProvider("nas", "sftp://127.0.0.1:$port/", "dj", "secret", keys)
+        val sent = synchronized(passwordsSent) { passwordsSent.size }
         val refused = runCatching { again.list(StorageLocation("nas")) }.exceptionOrNull() as StorageException
         assertEquals(StorageError.TLS, refused.kind)
+        assertFalse("a changed key is refused, not offered for trust again", refused is UnverifiedHostKeyException)
         assertTrue(refused.message!!.contains("SHA256:"))
+        assertEquals(sent, synchronized(passwordsSent) { passwordsSent.size })
         again.close()
     }
 
