@@ -128,7 +128,7 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                     val dock = DockModel(names[workspace.active] ?: "저장소", names[1 - workspace.active] ?: "저장소 선택", state.location == null,
                         canSearch = state.location != null && !state.searchOpen)
                     val actions = DockActions(home = { active.home() }, switchPanel = { controller.panel("폴더 전환") }, swap = { controller.activate(1 - workspace.active) },
-                        tasks = { controller.panel("작업 요약") }, search = { active.showSearch(true) }, player = { openPanel("재생 중") },
+                        tasks = { controller.panel("작업 요약") }, search = { active.showSearch(true) }, player = { if (player.video) openPanel("재생 중") else controller.panel("빠른 재생") },
                         toggle = { first.graph.playback.toggle() }, stop = { scope.launch { first.graph.playback.stop() } })
                     // Remembered so recomposition keeps one query; it reads only the running tasks' progress, not every payload.
                     val running by remember(first) { first.graph.dao.activeProgress() }.collectAsStateWithLifecycle(emptyList())
@@ -256,6 +256,9 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                     else models[pending.owner].enqueue(if (pending.move) "MOVE" else "COPY", pending.sources, pending.destination, policy, onQueued = { controller.completePreparation() }, onFinished = { controller.submitting(false) })
                 }
             } }
+            // Music opens quick controls from the mini player; video still goes straight to its picture.
+            "빠른 재생" -> QuickPlayerSheet(first.graph.playback, onDismiss = { controller.panel(null) }, onOpenPlayer = { openPanel("재생 중") },
+                onStop = { scope.launch { first.graph.playback.stop() } })
             "작업 요약" -> WorkspaceSheet("작업", onDismissRequest = { controller.panel(null) }) { TaskSummary(active) { controller.panel("작업") } }
             }
             }
@@ -412,7 +415,7 @@ private fun DestinationPicker(model: ExplorerViewModel, initial: StorageLocation
     }
 }
 
-private val SHEET_PANELS = setOf("폴더 전환", "목적지", "작업 요약")
+private val SHEET_PANELS = setOf("폴더 전환", "목적지", "작업 요약", "빠른 재생")
 
 /** The sheet on screen and the transfer it shows, kept while it plays its exit after state has moved on. */
 private class LeavingSheet {
