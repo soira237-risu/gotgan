@@ -109,10 +109,12 @@ class SftpProviderTest {
         Files.createSymbolicLink(File(root, "photos/up").toPath(), Paths.get(".."))
         File(root, "copies").mkdirs()
         val server = server(root, File(temp.root, "links.key"))
-        val sftp = SftpProvider("nas", "sftp://127.0.0.1:${server.port}/", "dj", "secret", MemoryKeys())
+        val keys = MemoryKeys()
+        val sftp = SftpProvider("nas", "sftp://127.0.0.1:${server.port}/", "dj", "secret", keys)
         val journal = FakeJournal()
         val engine = OperationEngine(journal, { sftp }, workRoot = temp.newFolder("work"), recordError = { _, _, _ -> })
         try {
+            firstConnect(sftp, keys)
             val listed = sftp.list(StorageLocation("nas", "photos")).associateBy { it.name }
             assertTrue(listed.getValue("backup").isLinkedDirectory); assertTrue(listed.getValue("up").isLinkedDirectory)
             assertFalse(listed.getValue("a.jpg").isLink)
