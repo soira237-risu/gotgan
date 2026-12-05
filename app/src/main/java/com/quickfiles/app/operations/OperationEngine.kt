@@ -395,7 +395,6 @@ class OperationEngine(
                 dao.task((dao.task(task) ?: error("작업 기록 없음")).copy(message = "SHA-256 내용 검증 중", speed = 0)).also { dao.task(task)?.let(onProgress) }
                 if (digest(dest, stage, null) != sourceHash) throw StorageException(StorageError.CONFLICT, "내용 검증에 실패했습니다. 원본을 보존했습니다.")
                 item = item.copy(phase = "VERIFIED", hash = sourceHash, bytes = sourceEntry.size ?: 0); dao.item(item)
-                verifiedNow = true
             }
             if (!verifiedNow && item.hash != digest(dest, stage, null)) throw StorageException(StorageError.CONFLICT, "임시 파일이 변경되었습니다.")
             val conflict = dest.find(destination)
