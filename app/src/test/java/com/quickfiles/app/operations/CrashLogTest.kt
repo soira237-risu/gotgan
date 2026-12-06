@@ -61,7 +61,7 @@ class CrashLogTest {
     }
 
     @Test fun redactsCredentialsInMessages() {
-        val text = log.read(log.record("t", IllegalArgumentException("GET https://dongjin:hunter2@nas.local/dav/a.jpg?token=abc&x=1 failed")))
+        val text = log.read(log.record("t", IllegalArgumentException("GET https://user:hunter2@nas.local/dav/a.jpg?token=abc&x=1 failed")))
         assertFalse(text, "hunter2" in text)
         assertFalse(text, "token=abc" in text)
         assertTrue(text, "https://***@nas.local/dav/a.jpg?token=***&x=1" in text)
