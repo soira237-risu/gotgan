@@ -5,6 +5,7 @@ plugins {
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     id("org.jetbrains.kotlin.kapt")
+    alias(libs.plugins.baselineprofile)
 }
 
 // Release key: CI passes GOTGAN_KEYSTORE_* environment variables (README "Release signing");
@@ -69,6 +70,16 @@ android {
 }
 
 // Room writes each schema version to app/schemas (committed); migration tests read them on the host and on devices.
+// app/src/main/generated/baselineProfiles holds the profile generated on an emulator by the baselineprofile module
+// (./gradlew :app:generateReleaseBaselineProfile, or the "Baseline profile" workflow). It is committed, so ordinary
+// builds package it without a device, and ProfileInstaller compiles those classes ahead of time on install.
+baselineProfile {
+    automaticGenerationDuringBuild = false
+    saveInSrc = true
+    // Startup and folder-scrolling code only; DEX layout puts it together in the primary dex.
+    dexLayoutOptimization = true
+}
+
 kapt {
     arguments { arg("room.schemaLocation", "$projectDir/schemas") }
 }
@@ -83,6 +94,9 @@ kotlin {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    // Installs the bundled Baseline Profile on devices where the Play Store does not (sideloaded APKs, F-Droid style installs).
+    implementation(libs.profileinstaller)
+    "baselineProfile"(project(":baselineprofile"))
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)

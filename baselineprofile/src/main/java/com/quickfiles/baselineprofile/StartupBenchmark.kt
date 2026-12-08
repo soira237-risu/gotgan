@@ -1,0 +1,52 @@
+package com.quickfiles.baselineprofile
+
+import androidx.benchmark.macro.BaselineProfileMode
+import androidx.benchmark.macro.CompilationMode
+import androidx.benchmark.macro.FrameTimingMetric
+import androidx.benchmark.macro.StartupMode
+import androidx.benchmark.macro.StartupTimingMetric
+import androidx.benchmark.macro.junit4.MacrobenchmarkRule
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Compares the app without ahead-of-time compilation (a fresh sideloaded install) to the app with its
+ * Baseline Profile applied, on the same device in the same run. Results land in
+ * baselineprofile/build/outputs/connected_android_test_additional_output.
+ */
+@RunWith(AndroidJUnit4::class)
+class StartupBenchmark {
+    @get:Rule val rule = MacrobenchmarkRule()
+
+    @Before fun fixture() = Fixture.prepare()
+
+    @Test fun coldStartNoCompilation() = coldStart(CompilationMode.None())
+    @Test fun coldStartBaselineProfile() = coldStart(CompilationMode.Partial(BaselineProfileMode.Require))
+
+    @Test fun openAndScrollFolderNoCompilation() = openAndScroll(CompilationMode.None())
+    @Test fun openAndScrollFolderBaselineProfile() = openAndScroll(CompilationMode.Partial(BaselineProfileMode.Require))
+
+    private fun coldStart(mode: CompilationMode) = rule.measureRepeated(
+        packageName = TARGET, metrics = listOf(StartupTimingMetric()), compilationMode = mode,
+        startupMode = StartupMode.COLD, iterations = ITERATIONS,
+        setupBlock = { Fixture.grantApp(); pressHome() },
+    ) {
+        startActivityAndWait()
+        awaitHome()
+    }
+
+    /** Cold start straight into the large folder, then the first flings while code is still warming up. */
+    private fun openAndScroll(mode: CompilationMode) = rule.measureRepeated(
+        packageName = TARGET, metrics = listOf(StartupTimingMetric(), FrameTimingMetric()), compilationMode = mode,
+        startupMode = StartupMode.COLD, iterations = ITERATIONS,
+        setupBlock = { Fixture.grantApp(); pressHome() },
+    ) {
+        openFixture()
+        scrollFolder()
+    }
+
+    private companion object { const val ITERATIONS = 10 }
+}
