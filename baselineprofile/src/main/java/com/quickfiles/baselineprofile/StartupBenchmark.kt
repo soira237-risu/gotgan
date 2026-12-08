@@ -61,8 +61,9 @@ class StartupBenchmark {
     @OptIn(ExperimentalMetricApi::class)
     private fun scrollFolder(mode: CompilationMode) = rule.measureRepeated(
         packageName = TARGET, metrics = listOf(FrameTimingGfxInfoMetric()), compilationMode = mode,
-        startupMode = StartupMode.COLD, iterations = ITERATIONS,
-        setupBlock = { Fixture.grantApp(); pressHome(); openFixture() },
+        // StartupMode.COLD would kill the process after the setup that opened the folder; kill it first instead.
+        startupMode = null, iterations = ITERATIONS,
+        setupBlock = { killProcess(); Fixture.grantApp(); pressHome(); openFixture() },
     ) {
         scrollFolder()
     }
