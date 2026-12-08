@@ -31,7 +31,12 @@ class MainActivity : ComponentActivity() {
     private val ownerPrompt: (() -> Unit) -> Unit = { confirmOwner(it) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+        // Named for the startup benchmark (baselineprofile module); costs nothing unless a trace is recording.
+        android.os.Trace.beginSection("Gotgan.MainActivity.onCreate")
+        try { super.onCreate(savedInstanceState); create(savedInstanceState) } finally { android.os.Trace.endSection() }
+    }
+
+    private fun create(savedInstanceState: Bundle?) {
         // Seed before composition: a recreated Activity must not briefly revoke an existing grant.
         hasStorageAccess = Environment.isExternalStorageManager()
         models = listOf("A", "B").map { tab ->
