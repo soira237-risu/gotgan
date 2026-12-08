@@ -28,8 +28,11 @@ class StartupBenchmark {
     @Test fun coldStartNoCompilation() = coldStart(CompilationMode.None())
     @Test fun coldStartBaselineProfile() = coldStart(CompilationMode.Partial(BaselineProfileMode.Require))
 
-    @Test fun openAndScrollFolderNoCompilation() = openAndScroll(CompilationMode.None())
-    @Test fun openAndScrollFolderBaselineProfile() = openAndScroll(CompilationMode.Partial(BaselineProfileMode.Require))
+    @Test fun openFolderNoCompilation() = openFolder(CompilationMode.None())
+    @Test fun openFolderBaselineProfile() = openFolder(CompilationMode.Partial(BaselineProfileMode.Require))
+
+    @Test fun scrollFolderNoCompilation() = scrollFolder(CompilationMode.None())
+    @Test fun scrollFolderBaselineProfile() = scrollFolder(CompilationMode.Partial(BaselineProfileMode.Require))
 
     private fun coldStart(mode: CompilationMode) = rule.measureRepeated(
         packageName = TARGET, metrics = startupMetrics, compilationMode = mode,
@@ -40,18 +43,27 @@ class StartupBenchmark {
         awaitHome()
     }
 
-    /**
-     * Cold start straight into the large folder, then the first flings while code is still warming up.
-     * Frames come from `dumpsys gfxinfo`: the emulator's software renderer leaves no frame timeline in
-     * Perfetto traces, which FrameTimingMetric needs.
-     */
-    @OptIn(ExperimentalMetricApi::class)
-    private fun openAndScroll(mode: CompilationMode) = rule.measureRepeated(
-        packageName = TARGET, metrics = listOf(StartupTimingMetric(), FrameTimingGfxInfoMetric()), compilationMode = mode,
+    /** Cold start straight into the large folder: time until the folder's first frame. */
+    private fun openFolder(mode: CompilationMode) = rule.measureRepeated(
+        packageName = TARGET, metrics = listOf(StartupTimingMetric()), compilationMode = mode,
         startupMode = StartupMode.COLD, iterations = ITERATIONS,
         setupBlock = { Fixture.grantApp(); pressHome() },
     ) {
         openFixture()
+    }
+
+    /**
+     * The first flings through the large folder in a freshly started process, while code is still cold.
+     * The folder opens in the untimed setup, so only scrolling frames are counted. Frames come from
+     * `dumpsys gfxinfo`: the emulator's software renderer leaves no frame timeline in Perfetto traces,
+     * which FrameTimingMetric needs.
+     */
+    @OptIn(ExperimentalMetricApi::class)
+    private fun scrollFolder(mode: CompilationMode) = rule.measureRepeated(
+        packageName = TARGET, metrics = listOf(FrameTimingGfxInfoMetric()), compilationMode = mode,
+        startupMode = StartupMode.COLD, iterations = ITERATIONS,
+        setupBlock = { Fixture.grantApp(); pressHome(); openFixture() },
+    ) {
         scrollFolder()
     }
 
