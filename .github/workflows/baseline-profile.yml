@@ -46,7 +46,7 @@ jobs:
 
       # Builds the release-like APKs before the emulator boots, so the emulator step is only device time.
       - name: Build app and benchmark APKs
-        run: ./gradlew :app:assembleNonMinifiedRelease :app:assembleBenchmarkRelease :baselineprofile:assemble --stacktrace
+        run: ./gradlew :app:assembleNonMinifiedRelease :app:assembleBenchmarkRelease :baselineprofile:assembleNonMinifiedRelease :baselineprofile:assembleBenchmarkRelease --stacktrace
 
       - name: Enable KVM
         run: |
