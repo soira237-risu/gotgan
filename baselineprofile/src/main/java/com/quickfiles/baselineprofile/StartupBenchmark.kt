@@ -5,6 +5,8 @@ import androidx.benchmark.macro.CompilationMode
 import androidx.benchmark.macro.FrameTimingMetric
 import androidx.benchmark.macro.StartupMode
 import androidx.benchmark.macro.StartupTimingMetric
+import androidx.benchmark.macro.TraceSectionMetric
+import androidx.benchmark.macro.ExperimentalMetricApi
 import androidx.benchmark.macro.junit4.MacrobenchmarkRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Before
@@ -30,7 +32,7 @@ class StartupBenchmark {
     @Test fun openAndScrollFolderBaselineProfile() = openAndScroll(CompilationMode.Partial(BaselineProfileMode.Require))
 
     private fun coldStart(mode: CompilationMode) = rule.measureRepeated(
-        packageName = TARGET, metrics = listOf(StartupTimingMetric()), compilationMode = mode,
+        packageName = TARGET, metrics = startupMetrics, compilationMode = mode,
         startupMode = StartupMode.COLD, iterations = ITERATIONS,
         setupBlock = { Fixture.grantApp(); pressHome() },
     ) {
@@ -48,5 +50,10 @@ class StartupBenchmark {
         scrollFolder()
     }
 
-    private companion object { const val ITERATIONS = 10 }
+    private companion object {
+        const val ITERATIONS = 10
+        /** Time to first frame, plus the app's own sections: building the AppGraph and MainActivity.onCreate. */
+        @OptIn(ExperimentalMetricApi::class)
+        val startupMetrics = listOf(StartupTimingMetric(), TraceSectionMetric("Gotgan.AppGraph"), TraceSectionMetric("Gotgan.MainActivity.onCreate"))
+    }
 }
