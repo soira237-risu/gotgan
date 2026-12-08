@@ -2,13 +2,14 @@ package com.quickfiles.baselineprofile
 
 import androidx.benchmark.macro.BaselineProfileMode
 import androidx.benchmark.macro.CompilationMode
-import androidx.benchmark.macro.FrameTimingGfxInfoMetric
+import androidx.benchmark.macro.FrameTimingMetric
 import androidx.benchmark.macro.StartupMode
 import androidx.benchmark.macro.StartupTimingMetric
 import androidx.benchmark.macro.TraceSectionMetric
 import androidx.benchmark.macro.ExperimentalMetricApi
 import androidx.benchmark.macro.junit4.MacrobenchmarkRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.junit.Assume
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -54,22 +55,25 @@ class StartupBenchmark {
 
     /**
      * The first flings through the large folder in a freshly started process, while code is still cold.
-     * The folder opens in the untimed setup, so only scrolling frames are counted. Frames come from
-     * `dumpsys gfxinfo`: the emulator's software renderer leaves no frame timeline in Perfetto traces,
-     * which FrameTimingMetric needs.
+     * The folder opens in the untimed setup, so only scrolling frames are counted. Phones only: the CI
+     * emulator's software renderer reports no frames, neither in Perfetto's frame timeline (FrameTimingMetric
+     * fails) nor in `dumpsys gfxinfo` (FrameTimingGfxInfoMetric counts 0).
      */
-    @OptIn(ExperimentalMetricApi::class)
-    private fun scrollFolder(mode: CompilationMode) = rule.measureRepeated(
-        packageName = TARGET, metrics = listOf(FrameTimingGfxInfoMetric()), compilationMode = mode,
-        // StartupMode.COLD would kill the process after the setup that opened the folder; kill it first instead.
-        startupMode = null, iterations = ITERATIONS,
-        setupBlock = { killProcess(); Fixture.grantApp(); pressHome(); openFixture() },
-    ) {
-        scrollFolder()
+    private fun scrollFolder(mode: CompilationMode) {
+        Assume.assumeFalse("Frame timing needs a phone", isEmulator)
+        rule.measureRepeated(
+            packageName = TARGET, metrics = listOf(FrameTimingMetric()), compilationMode = mode,
+            // StartupMode.COLD would kill the process after the setup that opened the folder; kill it first instead.
+            startupMode = null, iterations = ITERATIONS,
+            setupBlock = { killProcess(); Fixture.grantApp(); pressHome(); openFixture() },
+        ) {
+            scrollFolder()
+        }
     }
 
     private companion object {
         const val ITERATIONS = 10
+        val isEmulator = android.os.Build.HARDWARE == "ranchu" || android.os.Build.HARDWARE == "goldfish" || android.os.Build.FINGERPRINT.contains("generic")
         /** Time to first frame, plus the app's own sections: building the AppGraph and MainActivity.onCreate. */
         @OptIn(ExperimentalMetricApi::class)
         val startupMetrics = listOf(StartupTimingMetric(), TraceSectionMetric("Gotgan.AppGraph"), TraceSectionMetric("Gotgan.MainActivity.onCreate"))
