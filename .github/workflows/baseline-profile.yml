@@ -95,7 +95,7 @@ jobs:
           disable-animations: true
           script: |
             adb shell wm size 720x1600 && adb shell wm density 280
-            ./gradlew :app:generateReleaseBaselineProfile --stacktrace
+            ./gradlew :app:generateBaselineProfile --stacktrace
             if [ "$BENCHMARK" = 1 ]; then ./gradlew :baselineprofile:connectedBenchmarkReleaseAndroidTest -Pandroid.testInstrumentationRunnerArguments.androidx.benchmark.enabledRules=Macrobenchmark --stacktrace; fi
 
       - name: Summary

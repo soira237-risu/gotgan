@@ -9,7 +9,7 @@ import org.junit.runner.RunWith
 
 /**
  * Records the classes and methods used while starting, browsing a large folder and opening a photo.
- * Run with `./gradlew :app:generateReleaseBaselineProfile` on a device or emulator (API 33+ or rooted);
+ * Run with `./gradlew :app:generateBaselineProfile` on a device or emulator (API 33+ or rooted);
  * the result is written to app/src/main/generated/baselineProfiles.
  */
 @RunWith(AndroidJUnit4::class)

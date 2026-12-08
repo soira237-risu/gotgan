@@ -71,7 +71,7 @@ android {
 
 // Room writes each schema version to app/schemas (committed); migration tests read them on the host and on devices.
 // app/src/main/generated/baselineProfiles holds the profile generated on an emulator by the baselineprofile module
-// (./gradlew :app:generateReleaseBaselineProfile, or the "Baseline profile" workflow). It is committed, so ordinary
+// (./gradlew :app:generateBaselineProfile, or the "Baseline profile" workflow). It is committed, so ordinary
 // builds package it without a device, and ProfileInstaller compiles those classes ahead of time on install.
 baselineProfile {
     automaticGenerationDuringBuild = false
