@@ -76,6 +76,8 @@ android {
 baselineProfile {
     automaticGenerationDuringBuild = false
     saveInSrc = true
+    // One profile for every build type: written to src/main, not src/release.
+    mergeIntoMain = true
     // Startup and folder-scrolling code only; DEX layout puts it together in the primary dex.
     dexLayoutOptimization = true
 }

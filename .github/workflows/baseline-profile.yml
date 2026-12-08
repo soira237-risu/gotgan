@@ -104,8 +104,8 @@ jobs:
           {
             echo "## Baseline profile"
             for f in app/src/main/generated/baselineProfiles/*.txt; do [ -f "$f" ] && echo "- \`$f\`: $(wc -l < "$f") rules"; done
-            for f in $(find baselineprofile/build/outputs -name '*benchmarkData.json' 2>/dev/null); do
-              echo "### $f"
+            find baselineprofile/build/outputs -name '*benchmarkData.json' -print0 2>/dev/null | while IFS= read -r -d '' f; do
+              echo "### $(basename "$f")"
               python3 - "$f" <<'PY'
           import json, sys
           data = json.load(open(sys.argv[1]))
@@ -133,6 +133,6 @@ jobs:
         with:
           name: benchmark-results
           path: |
-            baselineprofile/build/outputs/
-            app/build/outputs/connected_android_test_additional_output/
+            baselineprofile/build/outputs/connected_android_test_additional_output/
+            baselineprofile/build/outputs/androidTest-results/
           if-no-files-found: ignore

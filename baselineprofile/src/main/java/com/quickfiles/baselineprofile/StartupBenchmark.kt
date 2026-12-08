@@ -2,7 +2,7 @@ package com.quickfiles.baselineprofile
 
 import androidx.benchmark.macro.BaselineProfileMode
 import androidx.benchmark.macro.CompilationMode
-import androidx.benchmark.macro.FrameTimingMetric
+import androidx.benchmark.macro.FrameTimingGfxInfoMetric
 import androidx.benchmark.macro.StartupMode
 import androidx.benchmark.macro.StartupTimingMetric
 import androidx.benchmark.macro.TraceSectionMetric
@@ -40,9 +40,14 @@ class StartupBenchmark {
         awaitHome()
     }
 
-    /** Cold start straight into the large folder, then the first flings while code is still warming up. */
+    /**
+     * Cold start straight into the large folder, then the first flings while code is still warming up.
+     * Frames come from `dumpsys gfxinfo`: the emulator's software renderer leaves no frame timeline in
+     * Perfetto traces, which FrameTimingMetric needs.
+     */
+    @OptIn(ExperimentalMetricApi::class)
     private fun openAndScroll(mode: CompilationMode) = rule.measureRepeated(
-        packageName = TARGET, metrics = listOf(StartupTimingMetric(), FrameTimingMetric()), compilationMode = mode,
+        packageName = TARGET, metrics = listOf(StartupTimingMetric(), FrameTimingGfxInfoMetric()), compilationMode = mode,
         startupMode = StartupMode.COLD, iterations = ITERATIONS,
         setupBlock = { Fixture.grantApp(); pressHome() },
     ) {
