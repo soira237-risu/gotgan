@@ -93,6 +93,8 @@ data class ExplorerState(
     val handoff: Handoff? = null,
     /** A confirmation that needs no answer; errors and questions use [notice] instead. */
     val toast: Toast? = null,
+    /** A pull-to-refresh re-read of the open folder is running; its entries stay on screen meanwhile. */
+    val refreshing: Boolean = false,
 )
 
 private data class FolderSnapshot(val entries: List<FileEntry>, val sort: SortOrder, val index: Int, val offset: Int, val direction: SortDirection, val anchor: ViewportAnchor)
@@ -118,6 +120,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     val state = mutableState.asStateFlow()
     private val folders = LinkedHashMap<String, FolderSnapshot>()
     private var browsing: Job? = null
+    private var pulling: Job? = null
     private var viewing: Job? = null
     private var editing: Job? = null
     private var browseGeneration = 0
@@ -268,7 +271,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         searching?.cancel(); searchGeneration++; searchReturn = null
         closePreview()
         textHistory.clear()
-        browsing?.cancel()
+        browsing?.cancel(); pulling?.cancel()
         val generation = ++browseGeneration
         val old = folders[location.key]
         val order = restoredSort ?: old?.sort ?: SortOrder.NAME
@@ -278,7 +281,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         val offset = old?.offset ?: restoredOffset
         val canUseCache = old != null && !refresh && (!isLocalSource(location.sourceId) || state.value.hasPermission)
         mutableState.update { it.copy(location = location, entries = if (canUseCache) old!!.entries else emptyList(), sort = order,
-            index = index, offset = offset, direction = direction, anchor = anchor, searchOpen = false, viewportEpoch = it.viewportEpoch + 1, loading = !canUseCache, error = null, selected = emptySet(), query = "", searchResults = null, searching = false, kind = null, date = null, size = null,
+            index = index, offset = offset, direction = direction, anchor = anchor, searchOpen = false, viewportEpoch = it.viewportEpoch + 1, loading = !canUseCache, refreshing = false, error = null, selected = emptySet(), query = "", searchResults = null, searching = false, kind = null, date = null, size = null,
             gridOverride = if (it.location == location) it.gridOverride else null, writable = !isLocalSource(location.sourceId) || it.hasPermission) }
         savePosition()
         if (location.sourceId != VAULT_SOURCE) viewModelScope.launch { graph.dao.save(SavedValue("recent:${location.key}", location.encode())); refreshPlaces() }
@@ -304,12 +307,42 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         }
     }
 
+    /**
+     * Pull-to-refresh: reads the open folder again from its source, servers included (unlike [revalidate]), while the
+     * current entries, scroll position and selection stay on screen. A failure keeps the old listing and says why.
+     */
+    fun pullRefresh() {
+        val current = state.value
+        val location = current.location ?: return
+        if (current.loading || current.refreshing || current.searchResults != null) return
+        // Without access a phone folder cannot be read at all; the full reload shows the permission state instead.
+        if (isLocalSource(location.sourceId) && !current.hasPermission) { navigate(location, refresh = true); return }
+        val generation = browseGeneration
+        mutableState.update { it.copy(refreshing = true) }
+        pulling = viewModelScope.launch {
+            try {
+                val source = provider(location.sourceId)
+                val stamp = folderStamp(source, location)
+                val entries = source.list(location).filterNot { OperationEngine.isManagedName(it.name) }
+                val sorted = withContext(Dispatchers.Default) { sortedEntries(entries, SortSpec(state.value.sort, state.value.direction)) }
+                val presentIds = sorted.mapTo(HashSet()) { it.id }
+                if (generation == browseGeneration && state.value.location == location) {
+                    keepStamp(location, stamp)
+                    mutableState.update { it.copy(entries = sorted, error = null, writable = source.capabilities.writable, selected = it.selected.filterTo(HashSet()) { id -> id in presentIds }) }
+                    rememberFolder()
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (generation == browseGeneration && state.value.location == location) notice(readableError(e)) }
+            finally { if (generation == browseGeneration) mutableState.update { it.copy(refreshing = false) } }
+        }
+    }
+
     fun home() {
         rememberFolder()
         searching?.cancel(); searchGeneration++; persisting?.cancel(); searchReturn = null
-        browsing?.cancel(); browseGeneration++
+        browsing?.cancel(); pulling?.cancel(); browseGeneration++
         closePreview()
-        mutableState.update { it.copy(location = null, entries = emptyList(), loading = false, error = null, selected = emptySet(), query = "", searchOpen = false, searchResults = null, kind = null, date = null, size = null, gridOverride = null) }
+        mutableState.update { it.copy(location = null, entries = emptyList(), loading = false, refreshing = false, error = null, selected = emptySet(), query = "", searchOpen = false, searchResults = null, kind = null, date = null, size = null, gridOverride = null) }
         saved["source"] = null
         viewModelScope.launch { graph.dao.removeSaved("tab:$tabId") }
     }

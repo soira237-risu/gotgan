@@ -92,6 +92,22 @@ class ExplorerDeviceTest {
         compose.waitUntil(10_000) { !model.state.value.loading && model.state.value.entries.any { it.name == "added-after-list.txt" } }
     }
 
+    @Test fun pullingListDownRefreshesInPlaceAndFindsNewFile() {
+        browseFixture()
+        val epoch = model.state.value.viewportEpoch
+        File(fixture, "added-before-pull.txt").writeText("A pull at the top should find this.")
+        compose.runOnIdle { assertFalse(model.state.value.entries.any { it.name == "added-before-pull.txt" }) }
+        compose.onNodeWithTag("folder-list").performTouchInput { swipeDown(startY = top + 10f, endY = bottom - 10f, durationMillis = 600) }
+        compose.waitUntil(10_000) { model.state.value.entries.any { it.name == "added-before-pull.txt" } && !model.state.value.refreshing }
+        compose.runOnIdle {
+            // Refreshed in place: no full reload (which would bump the viewport and blank the list), and nothing lost.
+            assertEquals(epoch, model.state.value.viewportEpoch)
+            assertFalse(model.state.value.loading)
+            assertEquals(324, model.state.value.entries.size)
+        }
+        compose.onNodeWithTag("folder-list").assertExists()
+    }
+
     @Test fun imageZoomRotationAndActivityRecreation() {
         browseFixture()
         val image = model.state.value.entries.first { it.isImage }
@@ -110,6 +126,8 @@ class ExplorerDeviceTest {
         } finally {
             compose.activityRule.scenario.onActivity { it.requestedOrientation = original }
         }
+        // Turning back recreates the activity once more; wait for its content before touching it.
+        compose.waitUntil(10_000) { runCatching { compose.onAllNodesWithTag("close-preview").fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false) }
         compose.onNodeWithTag("close-preview").performClick()
         compose.onNodeWithTag("folder-list").assertExists()
     }
