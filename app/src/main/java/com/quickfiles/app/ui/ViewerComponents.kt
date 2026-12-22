@@ -283,6 +283,15 @@ internal fun ArchiveDocumentView(preview: PreviewState, model: ExplorerViewModel
     var extract by remember { mutableStateOf(false) }
     var folder by remember { mutableStateOf(archiveStem(preview.entry.name) + "_extracted") }
     val images = remember(archive) { archive.entries.filter { !it.isDirectory && FileFormats.isImage(it.name) } }
+    // The page last read in this archive, so a comic continues where it was closed. Vault and received files leave no trace.
+    val readingKey = "archive:${preview.entry.id}".takeIf { preview.entry.location.sourceId != VAULT_SOURCE && preview.entry.location.sourceId != INBOX_SOURCE }
+    var lastPage by remember(archive) { mutableStateOf<String?>(null) }
+    LaunchedEffect(archive) { if (lastPage == null) lastPage = readingKey?.let { model.graph.dao.saved(it)?.value } }
+    LaunchedEffect(current) {
+        val page = current?.takeIf { FileFormats.isImage(it.name) } ?: return@LaunchedEffect
+        lastPage = page.name
+        readingKey?.let { model.graph.dao.save(SavedValue(it, page.name)) }
+    }
     BackHandler(current != null) { model.archivePage(null) }
     LaunchedEffect(current) {
         val item = current ?: return@LaunchedEffect
@@ -318,6 +327,8 @@ internal fun ArchiveDocumentView(preview: PreviewState, model: ExplorerViewModel
             // Members read like the trash list: name and size on the left, the selection circle on the right; tapping the name opens it.
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val all = selected.size == archive.entries.size && archive.entries.isNotEmpty()
+                val resume = images.indexOfFirst { it.name == lastPage }
+                if (resume >= 0) PillButton("이어 보기 · ${resume + 1}쪽", { model.archivePage(images[resume].name) }, Modifier.testTag("archive-resume"), primary = true, icon = Symbols.AutoStories)
                 PillButton(if (all) "선택 해제" else "전체 선택", { model.archiveSelection(if (all) emptySet() else archive.entries.map { it.name }.toSet()) })
                 PillButton(if (selected.isEmpty()) "압축 해제" else "${selected.size}개 압축 해제", { extract = true }, enabled = selected.isNotEmpty(), primary = true, icon = Symbols.FolderZip)
             }
