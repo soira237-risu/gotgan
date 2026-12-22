@@ -37,7 +37,7 @@ class PickerProbeDeviceTest {
             nodes().firstOrNull { it.text?.toString() == label || it.contentDescription?.toString() == label }?.let { return it }
             Thread.sleep(200)
         }
-        shot("missing")
+        shot("missing-${System.currentTimeMillis()}")
         throw AssertionError("no '$label' among ${labels()}")
     }
     private fun tap(node: AccessibilityNodeInfo) {
@@ -53,14 +53,17 @@ class PickerProbeDeviceTest {
         log("$name labels=${labels()}")
     }
 
-    @Test fun whereGotganAppears() {
-        val pick = Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE)
+    @Test fun anyFile() = probe("*/*", "any")
+    @Test fun imagesOnly() = probe("image/*", "img")
+
+    private fun probe(type: String, tag: String) {
+        val pick = Intent(Intent.ACTION_GET_CONTENT).setType(type).addCategory(Intent.CATEGORY_OPENABLE)
         context.packageManager.queryIntentActivities(pick, 0).forEach {
-            log("handler ${it.activityInfo.packageName}/${it.activityInfo.name} priority=${it.priority} default=${it.isDefault}")
+            log("$tag handler ${it.activityInfo.packageName}/${it.activityInfo.name} priority=${it.priority} default=${it.isDefault}")
         }
         context.startActivity(Intent.createChooser(pick, "probe").putExtra("android.intent.extra.AUTO_LAUNCH_SINGLE_CHOICE", false).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         Thread.sleep(4000)
-        shot("1-chooser")
+        shot("$tag-1-chooser")
         automation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
         Thread.sleep(2000)
 
@@ -74,20 +77,29 @@ class PickerProbeDeviceTest {
                     activity.activityResultRegistry.register("probe", ActivityResultContracts.StartActivityForResult()) { result = it.resultCode to it.data }.launch(pick)
                 }
                 Thread.sleep(4000)
-                shot("2-files")
+                shot("$tag-2-picker")
+                if (labels().none { it == "Show roots" }) {
+                    // The photo picker takes image requests; its menu leads back to the system file picker.
+                    tap(find("More options"))
+                    Thread.sleep(1500)
+                    shot("$tag-2b-menu")
+                    tap(nodes().first { (it.text ?: it.contentDescription)?.toString()?.startsWith("Browse") == true })
+                    Thread.sleep(4000)
+                    shot("$tag-2c-browse")
+                }
                 tap(find("Show roots"))
                 Thread.sleep(1500)
-                shot("3-drawer")
+                shot("$tag-3-drawer")
                 tap(find(context.getString(R.string.pick_label)))
                 Thread.sleep(3000)
-                shot("4-gotgan")
+                shot("$tag-4-gotgan")
                 tap(find(file.name))
                 val end = System.currentTimeMillis() + 15_000
                 while (result == null && System.currentTimeMillis() < end) Thread.sleep(100)
                 assertEquals(Activity.RESULT_OK, result?.first)
                 val bytes = context.contentResolver.openInputStream(result!!.second!!.data!!)!!.use { it.readBytes() }
                 assertArrayEquals(file.readBytes(), bytes)
-                log("RESULT ok uri=${result!!.second!!.data} bytes=${bytes.size}")
+                log("$tag RESULT ok uri=${result!!.second!!.data} bytes=${bytes.size}")
             }
         } finally { file.delete() }
     }
