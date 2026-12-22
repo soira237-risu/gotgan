@@ -1,5 +1,7 @@
 package com.quickfiles.app.playback
 
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
@@ -73,6 +75,7 @@ internal fun PlayerDismissFrame(enabled: Boolean, onDismiss: () -> Unit, entranc
     // It starts below the screen from the first frame so nothing flashes in place first.
     val enter = remember { Animatable(if (entrance > 0) 1f else 0f) }
     LaunchedEffect(entrance) { if (entrance > 0) { if (enter.value == 0f) enter.snapTo(1f); enter.animateTo(0f, com.quickfiles.app.ui.MaterialMotion.viewerEnter()) } }
+    val haptics = LocalHapticFeedback.current
     val dismiss by rememberUpdatedState(onDismiss)
     var leaving by remember { mutableStateOf(false) }
     // Setting leaving restarts the gesture block, so the exit must not run in its scope.
@@ -92,6 +95,7 @@ internal fun PlayerDismissFrame(enabled: Boolean, onDismiss: () -> Unit, entranc
                 var current = base
                 var anchor = Float.NaN
                 var released = false
+                var armed = false
                 while (true) {
                     val event = awaitPointerEvent()
                     if (event.changes.count { it.pressed } > 1) break
@@ -109,6 +113,9 @@ internal fun PlayerDismissFrame(enabled: Boolean, onDismiss: () -> Unit, entranc
                     if (!change.pressed) { released = true; break }
                     change.consume()
                     current = (base + change.position.y - anchor).coerceAtLeast(0f)
+                    // A tick where letting go starts to put the player away.
+                    val past = current >= size.height * .25f
+                    if (past != armed) { armed = past; if (past) haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) }
                     val target = current
                     launch { offset.snapTo(target) }
                 }

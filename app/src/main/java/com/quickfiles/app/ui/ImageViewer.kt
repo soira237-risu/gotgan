@@ -1,5 +1,7 @@
 package com.quickfiles.app.ui
 
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import com.quickfiles.app.ui.icons.Symbols
 import android.app.Activity
 import android.content.Context
@@ -89,6 +91,7 @@ internal fun AnimatedAssetImage(asset: Any, model: ExplorerViewModel, modifier: 
     val entrance = remember(asset) { androidx.compose.animation.core.Animatable(if (enterFrom != 0f) 0f else 1f) }
     var pan by remember(asset) { mutableStateOf(Offset.Zero) }
     // 0..1 while pulling a fitted image down to close: it shrinks and the viewer fades with it.
+    val haptics = LocalHapticFeedback.current
     var pull by remember(asset) { mutableFloatStateOf(0f) }
     var dimensions by remember(asset) { mutableStateOf(Size.Zero) }
     var error by remember(asset) { mutableStateOf(false) }
@@ -160,6 +163,7 @@ internal fun AnimatedAssetImage(asset: Any, model: ExplorerViewModel, modifier: 
                 var dragging = false
                 var multiTouch = false
                 // A fitted single-finger stroke commits to one axis: down closes the viewer, sideways turns the page.
+                var armed = false
                 var vertical: Boolean? = null
                 val startedAtFit = zoom <= 1.01f
                 do {
@@ -193,6 +197,9 @@ internal fun AnimatedAssetImage(asset: Any, model: ExplorerViewModel, modifier: 
                             }
                             if (vertical == true) {
                                 pan = Offset(0f, movement.y.coerceAtLeast(0f))
+                                // A tick where letting go starts to close the viewer.
+                                val past = movement.y >= 120f * density
+                                if (past != armed) { armed = past; if (past) haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) }
                                 pull = (movement.y / (size.height * .5f)).coerceIn(0f, 1f)
                                 dismissDrag?.invoke(pull)
                             } else if (vertical == false) {

@@ -1,5 +1,7 @@
 package com.quickfiles.app.ui
 
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateDpAsState
@@ -350,7 +352,11 @@ internal fun ViewControls(model: ExplorerViewModel, availableWidth: Float, state
     val glass = LocalGlass.current
     // In a folder (state given) the choice is remembered per folder; elsewhere it is the global default.
     val gridOn = state?.gridOverride ?: settings.grid
-    fun chooseGrid(grid: Boolean) { if (state != null) model.setGrid(grid) else model.updateSettings { it.copy(grid = grid) } }
+    val haptics = LocalHapticFeedback.current
+    fun chooseGrid(grid: Boolean) {
+        if (grid != gridOn) haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+        if (state != null) model.setGrid(grid) else model.updateSettings { it.copy(grid = grid) }
+    }
     @Composable fun capsule(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, icon: ImageVector? = null) {
         Row(modifier.height(44.dp).glass(glass).clickable(onClick = onClick).padding(start = if (icon != null) 10.dp else 14.dp, end = 14.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -583,10 +589,19 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
         val position = remember { anchor.resolve(entries) }
         val currentEntries by rememberUpdatedState(entries)
         DisposableEffect(model) { onDispose { model.flushViewport() } }
-        val click: (FileEntry) -> Unit = { if (model.state.value.selected.isNotEmpty()) model.select(it) else model.open(it) }
+        val haptics = LocalHapticFeedback.current
+        val click: (FileEntry) -> Unit = {
+            if (model.state.value.selected.isNotEmpty()) { model.select(it); haptics.performHapticFeedback(HapticFeedbackType.SegmentTick) }
+            else model.open(it)
+        }
         // A long press that starts selecting answers at once with the system's long-press tick.
-        val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
-        val selectionStarted: () -> Unit = { haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress) }
+        val selectionStarted: () -> Unit = { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
+        // Each file the stroke passes over ticks once; the first one already had the long-press answer.
+        val paint: (Set<String>, Boolean) -> Unit = { ids, selecting ->
+            val before = model.state.value.selected
+            model.paintSelection(ids, selecting, state)
+            if (before.isNotEmpty() && model.state.value.selected != before) haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
+        }
         // The gesture is keyed on the layout alone and reads entries through currentEntries, so a listing that refreshes
         // under the finger (files arriving from a running move, say) no longer cancels a long press or selection stroke.
         if (grid) {
@@ -624,12 +639,13 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
                     SelectionHit(it.id, Rect(item.offset.x.toFloat(), item.offset.y.toFloat(), (item.offset.x + item.size.width).toFloat(), (item.offset.y + item.size.height).toFloat()))
                 } } },
                 selected = { model.state.value.selected },
-                apply = { ids, selecting -> model.paintSelection(ids, selecting, state) },
+                apply = paint,
                 scroll = { grid.scrollBy(it) },
                 started = selectionStarted,
                 pinch = { scale, centroid ->
                     val item = grid.layoutInfo.visibleItemsInfo.firstOrNull { centroid.x >= it.offset.x && centroid.x < it.offset.x + it.size.width && centroid.y >= it.offset.y && centroid.y < it.offset.y + it.size.height }
                     if (item != null) model.viewport(ViewportAnchor(currentEntries.getOrNull(item.index)?.id, item.index, 0, "pinch"))
+                    if (currentDensity.step(scale < 1f) != currentDensity) haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                     scope.launch { model.graph.settings.update { it.copy(density = currentDensity.step(scale < 1f)) } }
                 })
             LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize().then(gesture).testTag("folder-grid"), state = grid, contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = bottomInset), horizontalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp), verticalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp)) {
@@ -657,7 +673,7 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
                     SelectionHit(it.id, Rect(horizontalPadding, item.offset.toFloat(), list.layoutInfo.viewportSize.width - horizontalPadding, (item.offset + item.size).toFloat()))
                 } } },
                 selected = { model.state.value.selected },
-                apply = { ids, selecting -> model.paintSelection(ids, selecting, state) },
+                apply = paint,
                 scroll = { list.scrollBy(it) },
                 started = selectionStarted)
             LazyColumn(Modifier.fillMaxSize().then(gesture).testTag("folder-list"), state = list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomInset)) {
