@@ -60,7 +60,7 @@ internal fun WorkspaceSheet(title: String, onDismissRequest: () -> Unit, content
         closing = true
         settle?.cancel()
         scope.launch {
-            reveal.animateTo(0f, MaterialMotion.spatial(), initialVelocity = if (travel > 0f) -velocity / travel else 0f)
+            reveal.animateTo(0f, MaterialMotion.surface(), initialVelocity = if (travel > 0f) -velocity / travel else 0f)
             after()
         }
     }
@@ -69,7 +69,7 @@ internal fun WorkspaceSheet(title: String, onDismissRequest: () -> Unit, content
     // Removed by state rather than by the sheet itself: leave the same way, then let go.
     LaunchedEffect(presence.visible) {
         if (presence.visible) return@LaunchedEffect
-        if (!closing) { closing = true; settle?.cancel(); reveal.animateTo(0f, MaterialMotion.spatial()) }
+        if (!closing) { closing = true; settle?.cancel(); reveal.animateTo(0f, MaterialMotion.surface()) }
         exited()
     }
     Dialog({ close() }, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
@@ -81,7 +81,7 @@ internal fun WorkspaceSheet(title: String, onDismissRequest: () -> Unit, content
             }
         }
         val density = LocalDensity.current
-        LaunchedEffect(travel > 0f) { if (travel > 0f && !closing) reveal.animateTo(1f, MaterialMotion.spatial()) }
+        LaunchedEffect(travel > 0f) { if (travel > 0f && !closing) reveal.animateTo(1f, MaterialMotion.surface()) }
         val dismissDistance = with(density) { 56.dp.toPx() }
         val dismissVelocity = with(density) { 1200.dp.toPx() }
         // Below the 8dp inset plus room for the navigation bar, so the sheet starts fully out of view.
@@ -111,7 +111,7 @@ internal fun WorkspaceSheet(title: String, onDismissRequest: () -> Unit, content
                                     else {
                                         settle?.cancel()
                                         settle = scope.launch {
-                                            animate(dragged, 0f, initialVelocity = velocity, animationSpec = MaterialMotion.spatial()) { value, _ -> dragged = value }
+                                            animate(dragged, 0f, initialVelocity = velocity, animationSpec = MaterialMotion.surface()) { value, _ -> dragged = value }
                                         }
                                     }
                                 })) {

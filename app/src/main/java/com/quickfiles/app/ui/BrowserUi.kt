@@ -1,5 +1,8 @@
 package com.quickfiles.app.ui
 
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateDpAsState
 import com.quickfiles.app.ui.icons.Symbols
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.BackEventCompat
@@ -120,7 +123,7 @@ fun ExplorerScreen(model: ExplorerViewModel, hasPermission: Boolean, settingsUna
             if (leave > 0f || dim < 1f || enter < 1f) {
                 launch { animate(dim, 1f, animationSpec = MaterialMotion.state()) { value, _ -> dim = value } }
                 launch { animate(enter, 1f, animationSpec = MaterialMotion.folderEnter()) { value, _ -> enter = value } }
-                animate(leave, 0f, animationSpec = MaterialMotion.spatial()) { value, _ -> leave = value }
+                animate(leave, 0f, animationSpec = MaterialMotion.surface()) { value, _ -> leave = value }
             }
             return@LaunchedEffect
         }
@@ -152,9 +155,9 @@ fun ExplorerScreen(model: ExplorerViewModel, hasPermission: Boolean, settingsUna
             // A folder change leaves from where the swipe left it and resets the swipe itself.
             val before = model.state.value.location
             model.back()
-            if (model.state.value.location == before) backProgress.animateTo(0f, MaterialMotion.spatial())
+            if (model.state.value.location == before) backProgress.animateTo(0f, MaterialMotion.surface())
         } catch (cancelled: CancellationException) {
-            backJob = scope.launch { backProgress.animateTo(0f, MaterialMotion.spatial()) }
+            backJob = scope.launch { backProgress.animateTo(0f, MaterialMotion.surface()) }
             throw cancelled
         } finally {
             predictiveBack = false
@@ -569,6 +572,11 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
     val columns = gridColumns(width, LocalDensity.current.fontScale, settings.density)
     val grid = state.gridOverride ?: settings.grid
     val layout = if (grid) "grid:$columns:${settings.density}" else "list:${settings.listDensity}"
+    val previousLayout = remember { arrayOfNulls<String>(1) }
+    // Keyed on the layout so the first frame of a new one already starts faded; the first one shown is simply there.
+    val arrival = remember(layout) { Animatable(if (previousLayout[0] == null) 1f else 0f).also { previousLayout[0] = layout } }
+    LaunchedEffect(arrival) { arrival.animateTo(1f, MaterialMotion.screenEnter(300)) }
+    Box(Modifier.graphicsLayer { alpha = arrival.value; scaleX = .94f + .06f * arrival.value; scaleY = scaleX }) {
     // Recreate only the layout state, keeping the provider's entry list and selection untouched.
     key(state.location?.key, state.viewportEpoch, layout, state.query, state.kind, state.date, state.size, state.searchResults != null) {
         val anchor = remember { model.currentViewportAnchor() }
@@ -658,12 +666,17 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
             }
         }
     }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewModel, grid: Boolean, relativeRoot: String?, listDensity: ListDensity = ListDensity.COMPACT, selecting: Boolean = false, square: Boolean = true, kept: Boolean = false, open: () -> Unit) {
-    val shape = MaterialTheme.shapes.small
+    // A selected file's picture takes another shape: rounder and set in a little on the grid, a circle in the list.
+    val corner by animateDpAsState(if (!selected) 12.dp else if (grid) 28.dp else listDensity.thumbnailSize.dp / 2,
+        MaterialMotion.spatialFast(), label = "file-selection-corner")
+    val inset = key(Unit) { animateFloatAsState(if (selected && grid) .92f else 1f, MaterialMotion.spatialFast(), label = "file-selection-inset") }
+    val shape = RoundedCornerShape(corner.coerceAtLeast(0.dp))
     val cardShape = MaterialTheme.shapes.medium
     val background = key(MaterialTheme.colorScheme) {
         animateColorAsState(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
@@ -688,6 +701,7 @@ private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewMod
     val icon = when { entry.isDirectory -> Symbols.FolderFilled; entry.isImage -> Symbols.Image; entry.isVideo -> Symbols.Movie; entry.isAudio -> Symbols.MusicNote; entry.isPdf -> Symbols.PictureAsPdf; entry.isArchive -> Symbols.FolderZip; else -> Symbols.Draft }
     @Composable fun thumbnail(size: Modifier) {
         Box(size.then(if (entry.isImage) Modifier.onPlaced { tile.coordinates = it }.graphicsLayer { alpha = if (model.flightEntryId == entry.id) 0f else 1f } else Modifier)
+            .graphicsLayer { scaleX = inset.value; scaleY = inset.value }
             .clip(shape).background(if (entry.isDirectory) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow), contentAlignment = Alignment.Center) {
             Icon(icon, null, Modifier.size(if (grid) 44.dp else 28.dp),
                 tint = if (entry.isDirectory) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -695,8 +709,8 @@ private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewMod
             else if (entry.isVideo || entry.isAudio) MediaThumbnail(entry, model, Modifier.fillMaxSize())
             // Grid tiles mark selection on the thumbnail; list rows use the trailing check instead.
             AnimatedVisibility(selected && grid, modifier = Modifier.align(Alignment.TopEnd),
-                enter = fadeIn(MaterialMotion.settle()) + scaleIn(MaterialMotion.settle(), initialScale = .8f), exit = ExitTransition.None) {
-                Icon(Symbols.CheckCircleFilled, "선택됨", Modifier.background(MaterialTheme.colorScheme.surface, shape).size(24.dp), tint = MaterialTheme.colorScheme.primary)
+                enter = fadeIn(MaterialMotion.effects()) + scaleIn(MaterialMotion.spatialFast(), initialScale = .4f), exit = ExitTransition.None) {
+                Icon(Symbols.CheckCircleFilled, "선택됨", Modifier.background(MaterialTheme.colorScheme.surface, CircleShape).size(24.dp), tint = MaterialTheme.colorScheme.primary)
             }
         }
     }

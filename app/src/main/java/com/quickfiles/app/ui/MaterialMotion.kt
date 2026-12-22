@@ -7,9 +7,9 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import com.quickfiles.app.storage.StorageLocation
 
-/** M3 easing/duration tokens; Compose supplies the system duration scale, springs included.
+/** M3 easing/duration tokens and M3 Expressive springs; Compose supplies the system duration scale, springs included.
  * https://github.com/material-components/material-components-android/blob/master/docs/theming/Motion.md
- * The pinned Compose Material3 1.4.0 exposes MotionScheme only internally.
+ * The spring values are those of material3's expressive motion scheme.
  */
 internal object MaterialMotion {
     private val standard = CubicBezierEasing(.2f, 0f, 0f, 1f)
@@ -41,9 +41,13 @@ internal object MaterialMotion {
     fun <T> pageTurn(): TweenSpec<T> = tween(250, easing = accelerate)
     /** Thumbnail cross-fade over the file-type icon (coil takes plain milliseconds). */
     const val THUMBNAIL_FADE_MS = 200
-    /** Floating glass that changes size or position: sheets, dock, mini player. Carries release velocity. */
-    fun <T> spatial(): SpringSpec<T> = spring(dampingRatio = .9f, stiffness = 700f)
-    fun <T> spatialFast(): SpringSpec<T> = spring(dampingRatio = .9f, stiffness = 1400f)
+    /** Controls that change size or position: dock, mini player, rearranged files. A small overshoot. */
+    fun <T> spatial(): SpringSpec<T> = spring(dampingRatio = .8f, stiffness = 380f)
+    /** Small things that answer a touch, such as a tile taking its selected shape. A visible bounce. */
+    fun <T> spatialFast(): SpringSpec<T> = spring(dampingRatio = .6f, stiffness = 800f)
+    /** Surfaces anchored to a screen edge (sheets, a viewer or panel settling back), where overshoot would open a gap.
+     * Carries release velocity. */
+    fun <T> surface(): SpringSpec<T> = spring(dampingRatio = .9f, stiffness = 700f)
     /** Opacity and colour; no overshoot. */
     fun <T> effects(): SpringSpec<T> = spring(dampingRatio = 1f, stiffness = 1600f)
 }

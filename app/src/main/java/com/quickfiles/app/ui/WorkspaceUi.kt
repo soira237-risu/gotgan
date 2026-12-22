@@ -330,7 +330,7 @@ internal fun FullPanel(title: String, close: () -> Unit, content: @Composable Co
                 events.collect { back = it.progress.coerceIn(0f, 1f) }
                 dismiss()
             } catch (cancelled: CancellationException) {
-                scope.launch { animate(back, 0f, animationSpec = MaterialMotion.spatial()) { value, _ -> back = value } }
+                scope.launch { animate(back, 0f, animationSpec = MaterialMotion.surface()) { value, _ -> back = value } }
                 throw cancelled
             }
         }
