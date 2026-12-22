@@ -283,21 +283,18 @@ private fun ImageSystemBars(immersive: Boolean) {
 @Composable
 internal fun ViewerTrashAction(preview: PreviewState, model: ExplorerViewModel, overMedia: Boolean = false) {
     val state by model.state.collectAsStateWithLifecycle()
-    var confirm by remember(preview.entry.id) { mutableStateOf(false) }
     var submitting by remember(preview.entry.id) { mutableStateOf(false) }
     val canTrash = state.writable && preview.entry.accessError == null &&
         (com.quickfiles.app.storage.isLocalSource(preview.entry.location.sourceId) || preview.entry.revision.strongEtag != null)
-    if (overMedia) GlassIconButton(Symbols.Delete, "휴지통으로 이동", { confirm = true }, Modifier.testTag("viewer-trash"),
+    // No question first: the viewer closes and the snackbar offers to undo.
+    val trash = {
+        submitting = true
+        model.enqueue("TRASH", listOf(preview.entry.location), destination = null,
+            onQueued = { model.closePreview() }, onFinished = { submitting = false }, preserveSelection = true)
+    }
+    if (overMedia) GlassIconButton(Symbols.Delete, "휴지통으로 이동", trash, Modifier.testTag("viewer-trash"),
         enabled = canTrash && !submitting, colors = MediaGlass, tint = Color.White)
-    else ToolIcon(Symbols.Delete, "휴지통으로 이동", { confirm = true }, enabled = canTrash && !submitting, modifier = Modifier.testTag("viewer-trash"))
-    if (confirm) AlertDialog(onDismissRequest = { if (!submitting) confirm = false }, title = { Text("휴지통으로 이동") },
-        text = { Text("‘${preview.entry.name}’을 휴지통으로 이동할까요? 휴지통에서 복원할 수 있습니다.") },
-        confirmButton = { TextButton(shape = ViewerButtonShape, enabled = !submitting, onClick = {
-            submitting = true
-            model.enqueue("TRASH", listOf(preview.entry.location), destination = null,
-                onQueued = { confirm = false; model.closePreview() }, onFinished = { submitting = false }, preserveSelection = true)
-        }, modifier = Modifier.testTag("confirm-viewer-trash")) { Text("휴지통으로 이동") } },
-        dismissButton = { TextButton(shape = ViewerButtonShape, enabled = !submitting, onClick = { confirm = false }) { Text("취소") } })
+    else ToolIcon(Symbols.Delete, "휴지통으로 이동", trash, enabled = canTrash && !submitting, modifier = Modifier.testTag("viewer-trash"))
 }
 
 /** Nearby images in the folder's visible order; the current one is wider and outlined. */

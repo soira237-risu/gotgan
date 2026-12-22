@@ -137,6 +137,16 @@ class OperationEngineTest {
         assertEquals("FAILED", journal.task(task)!!.state)
         assertEquals("new external content", phone.text("input.txt"))
     }
+    @Test fun aFinishedTrashTaskNamesExactlyWhatUndoCanBringBack() = runBlocking {
+        seed()
+        val id = engine().enqueue("TRASH", listOf(source())); engine().drain()
+        val trashed = engine().trashedBy(id)
+        assertEquals(journal.trashRows.keys.toList(), trashed)
+        engine().enqueue("RESTORE", extra = org.json.JSONObject().put("trashIds", org.json.JSONArray(trashed))); engine().drain()
+        assertNotNull(phone.stat(source()))
+        assertTrue("A restored record must not be offered again", engine().trashedBy(id).isEmpty())
+    }
+
     @Test fun restoreConflictDoesNotOverwriteAndPurgeRequiresOwnershipMarker() = runBlocking {
         seed(); engine().enqueue("TRASH", listOf(source())); engine().drain()
         val trash = journal.trashRows.values.single()

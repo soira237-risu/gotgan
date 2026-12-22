@@ -155,7 +155,7 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                                     Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 5.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                                         BarItem(Symbols.ContentCopy, "복사", { controller.prepare(PendingTransfer(workspace.active, selection.map { it.location }, false, states[1 - workspace.active].location)) }, Modifier.weight(1f))
                                         BarItem(Symbols.DriveFileMove, "이동", { controller.prepare(PendingTransfer(workspace.active, selection.map { it.location }, true, states[1 - workspace.active].location)) }, Modifier.weight(1f), enabled = canModify)
-                                        BarItem(Symbols.Delete, "휴지통", { command = "휴지통으로 이동" }, Modifier.weight(1f), enabled = canModify)
+                                        BarItem(Symbols.Delete, "휴지통", { active.enqueue("TRASH") }, Modifier.weight(1f), enabled = canModify)
                                         Box(Modifier.weight(1f)) {
                                             BarItem(Symbols.MoreHoriz, "더보기", { selectionMenu = true }, Modifier.fillMaxWidth())
                                             DropdownMenu(selectionMenu, { selectionMenu = false }) {
@@ -214,7 +214,11 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
             // Confirmations pass by above the dock (or the viewer's bottom edge) instead of asking for a tap.
             val snackbars = remember { SnackbarHostState() }
             states.forEachIndexed { index, folder -> folder.toast?.let { toast -> LaunchedEffect(index, toast.id) {
-                try { snackbars.showSnackbar(toast.message, withDismissAction = true) } finally { models[index].toastShown(toast.id) }
+                try {
+                    val result = snackbars.showSnackbar(toast.message, toast.action, withDismissAction = true,
+                        duration = if (toast.action == null) SnackbarDuration.Short else SnackbarDuration.Long)
+                    if (result == SnackbarResult.ActionPerformed) toast.run?.invoke()
+                } finally { models[index].toastShown(toast.id) }
             } } }
             SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter).then(if (viewerOwner != null) Modifier.navigationBarsPadding().padding(bottom = 16.dp) else Modifier.padding(bottom = bottomInset - 16.dp))
                 .padding(horizontal = 16.dp).testTag("toast")) { data ->

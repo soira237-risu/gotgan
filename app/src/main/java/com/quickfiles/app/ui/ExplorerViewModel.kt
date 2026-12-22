@@ -41,8 +41,8 @@ data class PreviewState(
     val token: String = UUID.randomUUID().toString(),
 )
 
-/** A passing confirmation shown as a snackbar; [id] lets the same text show again. */
-data class Toast(val message: String, val id: Long = System.nanoTime())
+/** A passing confirmation shown as a snackbar; [id] lets the same text show again. [action] labels the one thing it offers. */
+data class Toast(val message: String, val id: Long = System.nanoTime(), val action: String? = null, val run: (() -> Unit)? = null)
 
 data class Handoff(val name: String, val read: Long = 0, val total: Long? = null, val title: String = "다른 앱으로 열기")
 
@@ -643,10 +643,33 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         }
     }
 
+    private fun whenFinished(taskId: String, then: suspend (FileTask) -> Unit) {
+        viewModelScope.launch {
+            then(graph.dao.tasks().mapNotNull { tasks -> tasks.firstOrNull { it.id == taskId } }
+                .first { it.state in listOf("COMPLETE", "PARTIAL", "FAILED", "CANCELLED") })
+        }
+    }
+    /** Moving to the trash asks nothing beforehand; once it finishes, the snackbar offers to bring the files back. */
+    private fun offerUndo(taskId: String) = whenFinished(taskId) { task ->
+        val trashed = graph.operations.trashedBy(taskId)
+        val failed = if (task.failed > 0) " ${task.failed}개는 옮기지 못했습니다. ‘작업’에서 확인해 주세요." else ""
+        if (trashed.isEmpty()) { if (task.failed > 0) inform("휴지통으로 옮기지 못했습니다. ‘작업’에서 확인해 주세요."); return@whenFinished }
+        val name = graph.dao.trash(trashed.first())?.name
+        val moved = if (trashed.size == 1 && name != null) "‘$name’ 항목을 휴지통으로 옮겼습니다." else "${trashed.size}개 항목을 휴지통으로 옮겼습니다."
+        inform(moved + failed, "실행 취소") { restoreTrashed(trashed) }
+    }
+    private fun restoreTrashed(ids: List<String>) {
+        enqueue("RESTORE", emptyList(), null, extra = JSONObject().put("trashIds", JSONArray(ids)), preserveSelection = true, onTask = { taskId ->
+            whenFinished(taskId) { task ->
+                inform(if (task.state == "COMPLETE") "${ids.size}개 항목을 되돌렸습니다." else "되돌리지 못한 항목이 있습니다. ‘휴지통’과 ‘작업’을 확인해 주세요.")
+            }
+        })
+    }
+
     /** A problem or instruction the user must acknowledge: shown as a dialog. */
     fun notice(message: String?) { mutableState.update { it.copy(notice = message) } }
     /** A confirmation that something worked: shown briefly as a snackbar above the dock. */
-    fun inform(message: String) { mutableState.update { it.copy(toast = Toast(message)) } }
+    fun inform(message: String, action: String? = null, run: (() -> Unit)? = null) { mutableState.update { it.copy(toast = Toast(message, action = action, run = run)) } }
     fun toastShown(id: Long) { mutableState.update { if (it.toast?.id == id) it.copy(toast = null) else it } }
     fun visibleEntries(): List<FileEntry> = filters().let { filters ->
         val now = System.currentTimeMillis()
@@ -735,7 +758,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
             refreshPlaces()
         }
     }
-    fun enqueue(kind: String, sources: List<StorageLocation> = selection().map { it.location }, destination: StorageLocation? = state.value.location, policy: ConflictPolicy = ConflictPolicy.SKIP, extra: JSONObject = JSONObject(), onQueued: () -> Unit = {}, onFinished: () -> Unit = {}, preserveSelection: Boolean = false) {
+    fun enqueue(kind: String, sources: List<StorageLocation> = selection().map { it.location }, destination: StorageLocation? = state.value.location, policy: ConflictPolicy = ConflictPolicy.SKIP, extra: JSONObject = JSONObject(), onQueued: () -> Unit = {}, onFinished: () -> Unit = {}, preserveSelection: Boolean = false, onTask: (String) -> Unit = {}) {
         viewModelScope.launch {
             try {
                 graph.ready.await()
@@ -744,6 +767,8 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                 onQueued()
                 if (!preserveSelection) clearSelection()
                 TransferScheduler.schedule(getApplication(), graph.operations.needsNetwork(taskId))
+                if (kind == "TRASH") offerUndo(taskId)
+                onTask(taskId)
                 // The header and task journal already expose progress. Do not interrupt
                 // each file operation with an acknowledgement dialog.
             } catch (e: Exception) { if (e is CancellationException) throw e; notice(readableError(e)) }

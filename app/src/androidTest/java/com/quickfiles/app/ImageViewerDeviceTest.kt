@@ -101,11 +101,6 @@ class ImageViewerDeviceTest {
             compose.runOnIdle { model.open(entry) }
             compose.waitUntil(15_000) { model.state.value.preview?.loading == false }
             compose.onNodeWithTag("viewer-trash").performClick()
-            compose.onNodeWithText("취소").performClick()
-            assertTrue(File(run, entry.name).exists())
-            compose.onNodeWithTag("viewer-trash").performClick()
-            capture("image-trash-confirmation")
-            compose.onNodeWithTag("confirm-viewer-trash").performClick()
             compose.waitUntil(15_000) { model.state.value.preview == null }
             compose.waitUntil(30_000) { !File(run, entry.name).exists() }
             assertNull("Queued operations must not open acknowledgement dialogs", model.state.value.notice)
