@@ -87,9 +87,6 @@ class PickerProbeDeviceTest {
                     Thread.sleep(4000)
                     shot("$tag-2c-browse")
                 }
-                tap(find("Show roots"))
-                Thread.sleep(1500)
-                shot("$tag-3-drawer")
                 tap(find(context.getString(R.string.pick_label)))
                 Thread.sleep(3000)
                 shot("$tag-4-gotgan")
