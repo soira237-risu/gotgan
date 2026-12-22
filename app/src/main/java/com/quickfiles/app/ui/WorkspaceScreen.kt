@@ -402,12 +402,13 @@ private fun BackupSettings(model: ExplorerViewModel) {
                     Switch(rule.enabled, { model.setBackupEnabled(rule, it) }, modifier = Modifier.semantics { contentDescription = "${rule.source.path} 자동 백업" })
                 }
                 Text(when {
+                    last?.state == "PAUSED" -> "백업 일시정지 · ${last.message}"
                     last != null && last.state in com.quickfiles.app.operations.BackupRules.ACTIVE -> "백업 중 · ${last.message}"
                     last != null -> "마지막 백업 ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(last.updated))} · ${last.message}"
                     else -> "아직 백업하지 않았습니다."
                 }, style = MaterialTheme.typography.bodySmall, color = if (last?.state == "FAILED") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PillButton("지금 백업", { model.backupNow(rule) }, enabled = last?.state !in com.quickfiles.app.operations.BackupRules.ACTIVE)
+                    PillButton("지금 백업", { model.backupNow(rule) }, enabled = last?.state == "PAUSED" || last?.state !in com.quickfiles.app.operations.BackupRules.ACTIVE)
                     PillButton("삭제", { model.removeBackup(rule) })
                 }
             }

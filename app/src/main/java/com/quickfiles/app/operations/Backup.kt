@@ -55,12 +55,19 @@ class BackupRules(private val dao: ExplorerDao) {
     suspend fun remove(id: String) { dao.removeSaved(BackupRule.PREFIX + id); load() }
 
     /**
-     * Queues one backup pass for [rule] unless its previous pass is still waiting or running.
+     * Queues one backup pass for [rule] unless its previous pass is still waiting or running. A previous pass that
+     * was cut off (Wi-Fi lost, worker stopped, app killed) is resumed instead; one the user paused waits for them,
+     * unless they ask for the backup themselves ([byUser]).
      * @return the queued task id, or null when nothing was queued.
      */
-    suspend fun run(engine: OperationEngine, rule: BackupRule, now: Long = System.currentTimeMillis()): String? {
+    suspend fun run(engine: OperationEngine, rule: BackupRule, now: Long = System.currentTimeMillis(), byUser: Boolean = false): String? {
         val previous = rule.lastTask?.let { dao.task(it) }
-        if (previous != null && previous.state in ACTIVE) return null
+        if (previous != null && previous.state in ACTIVE) {
+            if (previous.state != "PAUSED" || !byUser && engine.heldByUser(previous)) return null
+            engine.resume(previous.id)
+            save(rule.copy(lastRun = now))
+            return previous.id
+        }
         val id = engine.enqueue("BACKUP", listOf(rule.source), rule.destination, ConflictPolicy.MERGE)
         save(rule.copy(lastRun = now, lastTask = id))
         return id
@@ -87,9 +94,12 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     override suspend fun getForegroundInfo() = ForegroundInfo(TransferScheduler.NOTIFICATION, TransferScheduler.notification(applicationContext), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
     override suspend fun doWork(): Result {
         val graph = AppGraph.get(applicationContext); graph.ready.await()
-        val queued = graph.backups.load().filter { it.enabled }.mapNotNull { rule -> runCatching { graph.backups.run(graph.operations, rule) }.getOrNull() }
-        if (queued.isEmpty()) return Result.success()
-        setForeground(getForegroundInfo())
+        graph.backups.load().filter { it.enabled }.forEach { rule -> runCatching { graph.backups.run(graph.operations, rule) } }
+        // Also picks up a pass that an earlier run queued but never got to.
+        if (graph.dao.nextTask() == null) return Result.success()
+        // Android 12+ refuses a foreground service while the app is in the background. The pass then runs as an ordinary
+        // worker; if the system stops it before it finishes, the next run resumes it.
+        try { setForeground(getForegroundInfo()) } catch (_: IllegalStateException) {}
         graph.operations.drain { task -> applicationContext.getSystemService(NotificationManager::class.java).notify(TransferScheduler.NOTIFICATION, TransferScheduler.notification(applicationContext, task)) }
         return Result.success()
     }
