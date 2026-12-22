@@ -151,8 +151,8 @@ internal fun ImagePreviewTransition(preview: PreviewState, model: ExplorerViewMo
                 events.collect { backScale = 1f - .1f * it.progress.coerceIn(0f, 1f); pull = .6f * it.progress.coerceIn(0f, 1f) }
                 close()
             } catch (cancelled: CancellationException) {
-                scope.launch { animate(backScale, 1f, animationSpec = MaterialMotion.spatial()) { value, _ -> backScale = value } }
-                scope.launch { animate(pull, 0f, animationSpec = MaterialMotion.spatial()) { value, _ -> pull = value } }
+                scope.launch { animate(backScale, 1f, animationSpec = MaterialMotion.surface()) { value, _ -> backScale = value } }
+                scope.launch { animate(pull, 0f, animationSpec = MaterialMotion.surface()) { value, _ -> pull = value } }
                 throw cancelled
             }
         }
@@ -218,7 +218,7 @@ internal fun DocumentPreviewTransition(owner: Int?, preview: PreviewState?, mode
                 events.collect { edge = if (it.swipeEdge == androidx.activity.BackEventCompat.EDGE_RIGHT) -1f else 1f; back = it.progress.coerceIn(0f, 1f) }
                 shownModel?.closePreview()
             } catch (cancelled: CancellationException) {
-                scope.launch { animate(back, 0f, animationSpec = MaterialMotion.spatial()) { value, _ -> back = value } }
+                scope.launch { animate(back, 0f, animationSpec = MaterialMotion.surface()) { value, _ -> back = value } }
                 throw cancelled
             }
         }

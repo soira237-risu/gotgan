@@ -12,6 +12,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import com.quickfiles.app.ui.CoverArt
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.material3.*
@@ -131,7 +133,7 @@ internal fun PlayerScreen(connection: PlaybackConnection, pip: Boolean, activity
             if (output.player !== visiblePlayer) output.player = visiblePlayer
             output.resizeMode = if (fill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
         }, onRelease = { it.player = null }, modifier = Modifier.fillMaxSize())
-        if (!state.video && !pip) AudioStage(state.title, Modifier.matchParentSize())
+        if (!state.video && !pip) AudioStage(state.title, state.artwork, Modifier.matchParentSize())
         if (pip && detail.buffering) {
             CircularProgressIndicator(Modifier.align(Alignment.Center).size(32.dp), color = Color.White, strokeWidth = 3.dp)
         } else if (pip && state.error != null) {
@@ -261,7 +263,7 @@ internal fun PlayerScreen(connection: PlaybackConnection, pip: Boolean, activity
  * Controls stay in the shared footer; the stage never covers them.
  */
 @Composable
-private fun AudioStage(title: String, modifier: Modifier = Modifier) {
+private fun AudioStage(title: String, artwork: ByteArray?, modifier: Modifier = Modifier) {
     BoxWithConstraints(modifier.background(Color(0xFF15110F)).clearAndSetSemantics { }) {
         val soft = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) Modifier.blur(72.dp) else Modifier
         val w = maxWidth; val h = maxHeight
@@ -269,15 +271,16 @@ private fun AudioStage(title: String, modifier: Modifier = Modifier) {
             Box(Modifier.offset(x = w * .05f, y = h * .12f).size(w * .75f).background(Color(0xFFDB7B5B), CircleShape))
             Box(Modifier.offset(x = w * .4f, y = h * .3f).size(w * .7f).background(Color(0xFF5A4C7A), CircleShape))
             Box(Modifier.offset(x = w * .2f, y = h * .55f).size(w * .6f).background(Color(0xFFC9A46A), CircleShape))
+            // With a cover, its own colours fill the stage; without the blur of API 31+ it would only be a second copy.
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) CoverArt(artwork, Modifier.matchParentSize()) {}
         }
         Box(Modifier.matchParentSize().background(Color(0x7315110F)))
         val landscape = maxWidth > maxHeight
         val art = (if (landscape) maxHeight * .42f else maxWidth * .68f).coerceAtMost(320.dp)
         Column(Modifier.align(Alignment.TopCenter).padding(top = if (landscape) 56.dp else maxHeight * .14f).padding(horizontal = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(Modifier.size(art).shadow(24.dp, RoundedCornerShape(32.dp)).background(
-                Brush.linearGradient(listOf(Color(0xFFE9A27E), Color(0xFFB85F4E), Color(0xFF4A3A62))), RoundedCornerShape(32.dp)),
-                contentAlignment = Alignment.Center) {
+            CoverArt(artwork, Modifier.size(art).shadow(24.dp, RoundedCornerShape(32.dp)).clip(RoundedCornerShape(32.dp)).background(
+                Brush.linearGradient(listOf(Color(0xFFE9A27E), Color(0xFFB85F4E), Color(0xFF4A3A62))))) {
                 Icon(Symbols.GraphicEq, null, Modifier.size(art * .4f), tint = Color(0xFFFFF3E6))
             }
             Spacer(Modifier.height(24.dp))

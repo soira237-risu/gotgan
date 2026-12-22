@@ -1,5 +1,10 @@
 package com.quickfiles.app.ui
 
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateDpAsState
 import com.quickfiles.app.ui.icons.Symbols
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.BackEventCompat
@@ -120,7 +125,7 @@ fun ExplorerScreen(model: ExplorerViewModel, hasPermission: Boolean, settingsUna
             if (leave > 0f || dim < 1f || enter < 1f) {
                 launch { animate(dim, 1f, animationSpec = MaterialMotion.state()) { value, _ -> dim = value } }
                 launch { animate(enter, 1f, animationSpec = MaterialMotion.folderEnter()) { value, _ -> enter = value } }
-                animate(leave, 0f, animationSpec = MaterialMotion.spatial()) { value, _ -> leave = value }
+                animate(leave, 0f, animationSpec = MaterialMotion.surface()) { value, _ -> leave = value }
             }
             return@LaunchedEffect
         }
@@ -152,9 +157,9 @@ fun ExplorerScreen(model: ExplorerViewModel, hasPermission: Boolean, settingsUna
             // A folder change leaves from where the swipe left it and resets the swipe itself.
             val before = model.state.value.location
             model.back()
-            if (model.state.value.location == before) backProgress.animateTo(0f, MaterialMotion.spatial())
+            if (model.state.value.location == before) backProgress.animateTo(0f, MaterialMotion.surface())
         } catch (cancelled: CancellationException) {
-            backJob = scope.launch { backProgress.animateTo(0f, MaterialMotion.spatial()) }
+            backJob = scope.launch { backProgress.animateTo(0f, MaterialMotion.surface()) }
             throw cancelled
         } finally {
             predictiveBack = false
@@ -347,7 +352,11 @@ internal fun ViewControls(model: ExplorerViewModel, availableWidth: Float, state
     val glass = LocalGlass.current
     // In a folder (state given) the choice is remembered per folder; elsewhere it is the global default.
     val gridOn = state?.gridOverride ?: settings.grid
-    fun chooseGrid(grid: Boolean) { if (state != null) model.setGrid(grid) else model.updateSettings { it.copy(grid = grid) } }
+    val haptics = LocalHapticFeedback.current
+    fun chooseGrid(grid: Boolean) {
+        if (grid != gridOn) haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+        if (state != null) model.setGrid(grid) else model.updateSettings { it.copy(grid = grid) }
+    }
     @Composable fun capsule(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, icon: ImageVector? = null) {
         Row(modifier.height(44.dp).glass(glass).clickable(onClick = onClick).padding(start = if (icon != null) 10.dp else 14.dp, end = 14.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -569,16 +578,30 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
     val columns = gridColumns(width, LocalDensity.current.fontScale, settings.density)
     val grid = state.gridOverride ?: settings.grid
     val layout = if (grid) "grid:$columns:${settings.density}" else "list:${settings.listDensity}"
+    val previousLayout = remember { arrayOfNulls<String>(1) }
+    // Keyed on the layout so the first frame of a new one already starts faded; the first one shown is simply there.
+    val arrival = remember(layout) { Animatable(if (previousLayout[0] == null) 1f else 0f).also { previousLayout[0] = layout } }
+    LaunchedEffect(arrival) { arrival.animateTo(1f, MaterialMotion.screenEnter(300)) }
+    Box(Modifier.graphicsLayer { alpha = arrival.value; scaleX = .94f + .06f * arrival.value; scaleY = scaleX }) {
     // Recreate only the layout state, keeping the provider's entry list and selection untouched.
     key(state.location?.key, state.viewportEpoch, layout, state.query, state.kind, state.date, state.size, state.searchResults != null) {
         val anchor = remember { model.currentViewportAnchor() }
         val position = remember { anchor.resolve(entries) }
         val currentEntries by rememberUpdatedState(entries)
         DisposableEffect(model) { onDispose { model.flushViewport() } }
-        val click: (FileEntry) -> Unit = { if (model.state.value.selected.isNotEmpty()) model.select(it) else model.open(it) }
+        val haptics = LocalHapticFeedback.current
+        val click: (FileEntry) -> Unit = {
+            if (model.state.value.selected.isNotEmpty()) { model.select(it); haptics.performHapticFeedback(HapticFeedbackType.SegmentTick) }
+            else model.open(it)
+        }
         // A long press that starts selecting answers at once with the system's long-press tick.
-        val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
-        val selectionStarted: () -> Unit = { haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress) }
+        val selectionStarted: () -> Unit = { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
+        // Each file the stroke passes over ticks once; the first one already had the long-press answer.
+        val paint: (Set<String>, Boolean) -> Unit = { ids, selecting ->
+            val before = model.state.value.selected
+            model.paintSelection(ids, selecting, state)
+            if (before.isNotEmpty() && model.state.value.selected != before) haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
+        }
         // The gesture is keyed on the layout alone and reads entries through currentEntries, so a listing that refreshes
         // under the finger (files arriving from a running move, say) no longer cancels a long press or selection stroke.
         if (grid) {
@@ -616,12 +639,13 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
                     SelectionHit(it.id, Rect(item.offset.x.toFloat(), item.offset.y.toFloat(), (item.offset.x + item.size.width).toFloat(), (item.offset.y + item.size.height).toFloat()))
                 } } },
                 selected = { model.state.value.selected },
-                apply = { ids, selecting -> model.paintSelection(ids, selecting, state) },
+                apply = paint,
                 scroll = { grid.scrollBy(it) },
                 started = selectionStarted,
                 pinch = { scale, centroid ->
                     val item = grid.layoutInfo.visibleItemsInfo.firstOrNull { centroid.x >= it.offset.x && centroid.x < it.offset.x + it.size.width && centroid.y >= it.offset.y && centroid.y < it.offset.y + it.size.height }
                     if (item != null) model.viewport(ViewportAnchor(currentEntries.getOrNull(item.index)?.id, item.index, 0, "pinch"))
+                    if (currentDensity.step(scale < 1f) != currentDensity) haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                     scope.launch { model.graph.settings.update { it.copy(density = currentDensity.step(scale < 1f)) } }
                 })
             LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize().then(gesture).testTag("folder-grid"), state = grid, contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = bottomInset), horizontalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp), verticalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp)) {
@@ -649,7 +673,7 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
                     SelectionHit(it.id, Rect(horizontalPadding, item.offset.toFloat(), list.layoutInfo.viewportSize.width - horizontalPadding, (item.offset + item.size).toFloat()))
                 } } },
                 selected = { model.state.value.selected },
-                apply = { ids, selecting -> model.paintSelection(ids, selecting, state) },
+                apply = paint,
                 scroll = { list.scrollBy(it) },
                 started = selectionStarted)
             LazyColumn(Modifier.fillMaxSize().then(gesture).testTag("folder-list"), state = list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomInset)) {
@@ -658,12 +682,17 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
             }
         }
     }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewModel, grid: Boolean, relativeRoot: String?, listDensity: ListDensity = ListDensity.COMPACT, selecting: Boolean = false, square: Boolean = true, kept: Boolean = false, open: () -> Unit) {
-    val shape = MaterialTheme.shapes.small
+    // A selected file's picture takes another shape: rounder and set in a little on the grid, a circle in the list.
+    val corner by animateDpAsState(if (!selected) 12.dp else if (grid) 28.dp else listDensity.thumbnailSize.dp / 2,
+        MaterialMotion.spatialFast(), label = "file-selection-corner")
+    val inset = key(Unit) { animateFloatAsState(if (selected && grid) .92f else 1f, MaterialMotion.spatialFast(), label = "file-selection-inset") }
+    val shape = RoundedCornerShape(corner.coerceAtLeast(0.dp))
     val cardShape = MaterialTheme.shapes.medium
     val background = key(MaterialTheme.colorScheme) {
         animateColorAsState(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
@@ -688,6 +717,7 @@ private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewMod
     val icon = when { entry.isDirectory -> Symbols.FolderFilled; entry.isImage -> Symbols.Image; entry.isVideo -> Symbols.Movie; entry.isAudio -> Symbols.MusicNote; entry.isPdf -> Symbols.PictureAsPdf; entry.isArchive -> Symbols.FolderZip; else -> Symbols.Draft }
     @Composable fun thumbnail(size: Modifier) {
         Box(size.then(if (entry.isImage) Modifier.onPlaced { tile.coordinates = it }.graphicsLayer { alpha = if (model.flightEntryId == entry.id) 0f else 1f } else Modifier)
+            .graphicsLayer { scaleX = inset.value; scaleY = inset.value }
             .clip(shape).background(if (entry.isDirectory) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow), contentAlignment = Alignment.Center) {
             Icon(icon, null, Modifier.size(if (grid) 44.dp else 28.dp),
                 tint = if (entry.isDirectory) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -695,8 +725,8 @@ private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewMod
             else if (entry.isVideo || entry.isAudio) MediaThumbnail(entry, model, Modifier.fillMaxSize())
             // Grid tiles mark selection on the thumbnail; list rows use the trailing check instead.
             AnimatedVisibility(selected && grid, modifier = Modifier.align(Alignment.TopEnd),
-                enter = fadeIn(MaterialMotion.settle()) + scaleIn(MaterialMotion.settle(), initialScale = .8f), exit = ExitTransition.None) {
-                Icon(Symbols.CheckCircleFilled, "선택됨", Modifier.background(MaterialTheme.colorScheme.surface, shape).size(24.dp), tint = MaterialTheme.colorScheme.primary)
+                enter = fadeIn(MaterialMotion.effects()) + scaleIn(MaterialMotion.spatialFast(), initialScale = .4f), exit = ExitTransition.None) {
+                Icon(Symbols.CheckCircleFilled, "선택됨", Modifier.background(MaterialTheme.colorScheme.surface, CircleShape).size(24.dp), tint = MaterialTheme.colorScheme.primary)
             }
         }
     }

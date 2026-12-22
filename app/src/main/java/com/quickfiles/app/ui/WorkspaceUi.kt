@@ -1,5 +1,7 @@
 package com.quickfiles.app.ui
 
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import com.quickfiles.app.ui.icons.Symbols
 import androidx.compose.animation.*
 
@@ -84,6 +86,7 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
         val canSplit = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE && maxWidth >= 720.dp
         val split = canSplit && workspace.split
         if (workspace.ready) {
+            val haptics = LocalHapticFeedback.current
             val headerStates = listOf(rememberTopAppBarState(), rememberTopAppBarState())
             val selecting = state.selected.isNotEmpty()
             val showPlayer = player.visible && !selecting && workspace.pending == null
@@ -112,7 +115,10 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                         }
                     }
                 }
-                CompositionLocalProvider(LocalBackdrop provides backdrop) {
+                // A viewer or full panel over the dock hides the mini player, so its video need not be decoded.
+                val miniVideo: (@Composable (Modifier) -> Unit)? = if (viewerOwner != null || workspace.panel != null || player.error != null) null
+                    else { modifier -> MiniVideo(first.graph.playback, modifier) }
+                CompositionLocalProvider(LocalBackdrop provides backdrop, LocalMiniVideo provides miniVideo) {
                 Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     active.picker?.let { request -> if (workspace.panel == null) PickerBar(request, active, state) }
                     AnimatedVisibility(workspace.pending != null && workspace.panel == null, Modifier.align(Alignment.CenterHorizontally),
@@ -127,7 +133,7 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                     val names = states.mapIndexed { index, folder -> folder.location?.let { it.path.substringAfterLast('/').ifEmpty { models[index].sourceName(it.sourceId) } } }
                     val dock = DockModel(names[workspace.active] ?: "저장소", names[1 - workspace.active] ?: "저장소 선택", state.location == null,
                         canSearch = state.location != null && !state.searchOpen)
-                    val actions = DockActions(home = { active.home() }, switchPanel = { controller.panel("폴더 전환") }, swap = { controller.activate(1 - workspace.active) },
+                    val actions = DockActions(home = { active.home() }, switchPanel = { controller.panel("폴더 전환") }, swap = { haptics.performHapticFeedback(HapticFeedbackType.SegmentTick); controller.activate(1 - workspace.active) },
                         tasks = { controller.panel("작업 요약") }, search = { active.showSearch(true) }, player = { if (player.video) openPanel("재생 중") else controller.panel("빠른 재생") },
                         toggle = { first.graph.playback.toggle() }, stop = { scope.launch { first.graph.playback.stop() } })
                     // Remembered so recomposition keeps one query; it reads only the running tasks' progress, not every payload.
@@ -155,7 +161,7 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                                     Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 5.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                                         BarItem(Symbols.ContentCopy, "복사", { controller.prepare(PendingTransfer(workspace.active, selection.map { it.location }, false, states[1 - workspace.active].location)) }, Modifier.weight(1f))
                                         BarItem(Symbols.DriveFileMove, "이동", { controller.prepare(PendingTransfer(workspace.active, selection.map { it.location }, true, states[1 - workspace.active].location)) }, Modifier.weight(1f), enabled = canModify)
-                                        BarItem(Symbols.Delete, "휴지통", { command = "휴지통으로 이동" }, Modifier.weight(1f), enabled = canModify)
+                                        BarItem(Symbols.Delete, "휴지통", { haptics.performHapticFeedback(HapticFeedbackType.Confirm); active.enqueue("TRASH") }, Modifier.weight(1f), enabled = canModify)
                                         Box(Modifier.weight(1f)) {
                                             BarItem(Symbols.MoreHoriz, "더보기", { selectionMenu = true }, Modifier.fillMaxWidth())
                                             DropdownMenu(selectionMenu, { selectionMenu = false }) {
@@ -214,7 +220,11 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
             // Confirmations pass by above the dock (or the viewer's bottom edge) instead of asking for a tap.
             val snackbars = remember { SnackbarHostState() }
             states.forEachIndexed { index, folder -> folder.toast?.let { toast -> LaunchedEffect(index, toast.id) {
-                try { snackbars.showSnackbar(toast.message, withDismissAction = true) } finally { models[index].toastShown(toast.id) }
+                try {
+                    val result = snackbars.showSnackbar(toast.message, toast.action, withDismissAction = true,
+                        duration = if (toast.action == null) SnackbarDuration.Short else SnackbarDuration.Long)
+                    if (result == SnackbarResult.ActionPerformed) toast.run?.invoke()
+                } finally { models[index].toastShown(toast.id) }
             } } }
             SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter).then(if (viewerOwner != null) Modifier.navigationBarsPadding().padding(bottom = 16.dp) else Modifier.padding(bottom = bottomInset - 16.dp))
                 .padding(horizontal = 16.dp).testTag("toast")) { data ->
@@ -326,7 +336,7 @@ internal fun FullPanel(title: String, close: () -> Unit, content: @Composable Co
                 events.collect { back = it.progress.coerceIn(0f, 1f) }
                 dismiss()
             } catch (cancelled: CancellationException) {
-                scope.launch { animate(back, 0f, animationSpec = MaterialMotion.spatial()) { value, _ -> back = value } }
+                scope.launch { animate(back, 0f, animationSpec = MaterialMotion.surface()) { value, _ -> back = value } }
                 throw cancelled
             }
         }

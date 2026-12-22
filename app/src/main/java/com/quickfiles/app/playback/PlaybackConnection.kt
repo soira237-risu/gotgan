@@ -24,6 +24,8 @@ data class PlaybackState(
     val title: String = "", val playing: Boolean = false, val playWhenReady: Boolean = false,
     val visible: Boolean = false, val error: String? = null, val retryable: Boolean = false,
     val video: Boolean = false,
+    /** The cover embedded in the playing file, as the player read it from its tags. */
+    val artwork: ByteArray? = null,
 )
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlaybackConnection(private val context: Context) {
@@ -130,6 +132,7 @@ class PlaybackConnection(private val context: Context) {
         state.value = state.value.copy(title = player.mediaMetadata.title?.toString().orEmpty(),
             playing = player.isPlaying, playWhenReady = player.playWhenReady, visible = player.mediaItemCount > 0,
             video = player.mediaMetadata.mediaType == MediaMetadata.MEDIA_TYPE_VIDEO,
+            artwork = player.mediaMetadata.artworkData,
             error = if (player.playerError == null) null else state.value.error,
             retryable = if (player.playerError == null) false else state.value.retryable)
     }

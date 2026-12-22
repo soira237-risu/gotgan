@@ -134,7 +134,12 @@ internal fun MiniPlayer(player: PlaybackState, actions: DockActions, modifier: M
 private fun PlayerBody(player: PlaybackState, actions: DockActions, modifier: Modifier) {
     Row(modifier.fillMaxHeight().clip(CircleShape).clickable(onClickLabel = if (player.video) "재생 화면 열기" else "빠른 재생 제어 열기", onClick = actions.player).testTag("mini-player-open"),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.size(40.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape), contentAlignment = Alignment.Center) {
+        val video = LocalMiniVideo.current
+        if (player.video) Box(Modifier.size(width = 64.dp, height = 40.dp).clip(MaterialTheme.shapes.small)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
+            Icon(Symbols.Movie, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            video?.invoke(Modifier.matchParentSize())
+        } else CoverArt(player.artwork, Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
             Icon(Symbols.MusicNote, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Column(Modifier.weight(1f)) {
