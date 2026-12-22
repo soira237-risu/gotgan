@@ -115,7 +115,10 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                         }
                     }
                 }
-                CompositionLocalProvider(LocalBackdrop provides backdrop) {
+                // A viewer or full panel over the dock hides the mini player, so its video need not be decoded.
+                val miniVideo: (@Composable (Modifier) -> Unit)? = if (viewerOwner != null || workspace.panel != null || player.error != null) null
+                    else { modifier -> MiniVideo(first.graph.playback, modifier) }
+                CompositionLocalProvider(LocalBackdrop provides backdrop, LocalMiniVideo provides miniVideo) {
                 Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     active.picker?.let { request -> if (workspace.panel == null) PickerBar(request, active, state) }
                     AnimatedVisibility(workspace.pending != null && workspace.panel == null, Modifier.align(Alignment.CenterHorizontally),
