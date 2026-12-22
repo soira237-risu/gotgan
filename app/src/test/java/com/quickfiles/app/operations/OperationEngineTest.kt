@@ -55,6 +55,60 @@ class OperationEngineTest {
         assertEquals("one", phone.text("DCIM/Camera/1.jpg"))
         assertEquals(second, rules.load().single().lastTask)
     }
+    @Test fun copyAndBackupLeaveTheAppsOwnTrashBehindWhileAMoveStillWaits() = runBlocking {
+        phone.folder("DCIM"); phone.file("DCIM/keep.jpg", "keep"); phone.file("DCIM/gone.jpg", "gone"); nas.folder("out"); nas.folder("backup")
+        val engine = engine()
+        engine.enqueue("TRASH", listOf(StorageLocation("phone", "DCIM/gone.jpg"))); engine.drain()
+        val source = listOf(StorageLocation("phone", "DCIM"))
+
+        val copy = engine.enqueue("COPY", source, destination()); engine.drain()
+        assertEquals("COMPLETE", journal.task(copy)!!.state)
+        assertEquals(listOf("out/DCIM", "out/DCIM/keep.jpg"), nas.nodes.keys.filter { it.startsWith("out/") }.sorted())
+
+        val rules = BackupRules(journal)
+        rules.save(BackupRule(source = source.single(), destination = StorageLocation("nas", "backup")))
+        val backup = rules.run(engine, rules.rules.value.single())!!; engine.drain()
+        assertEquals("COMPLETE", journal.task(backup)!!.state)
+        assertEquals(listOf("backup/DCIM", "backup/DCIM/keep.jpg"), nas.nodes.keys.filter { it.startsWith("backup/") }.sorted())
+
+        nas.folder("moved")
+        val move = engine.enqueue("MOVE", source, StorageLocation("nas", "moved")); engine.drain()
+        assertEquals("FAILED", journal.task(move)!!.state)
+        assertEquals("keep", phone.text("DCIM/keep.jpg"))
+        assertEquals("gone", phone.text(journal.trashRows.values.single().payloadPath))
+    }
+    @Test fun anInterruptedBackupIsResumedByTheNextPassAndTakesNewFilesAlong() = runBlocking {
+        phone.folder("DCIM"); phone.file("DCIM/1.jpg", "one"); phone.file("DCIM/2.jpg", "two"); nas.folder("backup")
+        val engine = engine(); val rules = BackupRules(journal)
+        rules.save(BackupRule(source = StorageLocation("phone", "DCIM"), destination = StorageLocation("nas", "backup")))
+        val id = rules.run(engine, rules.rules.value.single())!!
+        // Cut the pass off while the second upload is being verified, the way a stopped worker does.
+        lateinit var worker: Job
+        worker = launch(start = CoroutineStart.LAZY) { engine.drain { if (nas.puts == 2) worker.cancel() } }
+        worker.start(); worker.join()
+        assertEquals("PAUSED", journal.task(id)!!.state)
+        assertFalse(nas.nodes.containsKey("backup/DCIM/2.jpg"))
+        // A new photo arrives, which also moves the folder's own timestamp.
+        phone.file("DCIM/3.jpg", "three"); phone.folder("DCIM")
+        assertEquals(id, rules.run(engine, rules.rules.value.single()))
+        engine.drain()
+        assertEquals("COMPLETE", journal.task(id)!!.state)
+        assertEquals("one", nas.text("backup/DCIM/1.jpg")); assertEquals("two", nas.text("backup/DCIM/2.jpg")); assertEquals("three", nas.text("backup/DCIM/3.jpg"))
+        assertTrue("No partial upload is left behind", nas.nodes.keys.none { it.endsWith(".part") })
+    }
+    @Test fun aBackupTheUserPausedWaitsUntilTheyAskForIt() = runBlocking {
+        phone.folder("DCIM"); phone.file("DCIM/1.jpg", "one"); nas.folder("backup")
+        val engine = engine(); val rules = BackupRules(journal)
+        rules.save(BackupRule(source = StorageLocation("phone", "DCIM"), destination = StorageLocation("nas", "backup")))
+        val id = rules.run(engine, rules.rules.value.single())!!
+        engine.pause(id)
+        assertNull(rules.run(engine, rules.rules.value.single()))
+        assertEquals("PAUSED", journal.task(id)!!.state)
+        assertEquals(id, rules.run(engine, rules.rules.value.single(), byUser = true))
+        engine.drain()
+        assertEquals("COMPLETE", journal.task(id)!!.state)
+        assertEquals("one", nas.text("backup/DCIM/1.jpg"))
+    }
     @Test fun backupRulesRoundTripAndRejectWrongDirections() {
         val rule = BackupRule(source = StorageLocation("phone", "DCIM/Camera"), destination = StorageLocation("nas", "backup"), enabled = false, lastRun = 5, lastTask = "t")
         assertEquals(rule, BackupRule.decode(rule.encode()))

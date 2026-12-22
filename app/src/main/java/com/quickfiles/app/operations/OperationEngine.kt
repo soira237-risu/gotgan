@@ -97,7 +97,9 @@ class OperationEngine(
     suspend fun pause(id: String, cancel: Boolean = false) {
         val task = dao.task(id) ?: return
         if (task.state in setOf("COMPLETE", "CANCELLED")) return
-        dao.task(task.copy(state = if (cancel) "CANCELLED" else "PAUSED", message = if (cancel) "취소됨 · 완료된 파일과 복구 가능한 임시 파일은 보존됩니다." else "일시정지됨"))
+        // Remembered apart from the state: an interrupted task is PAUSED too, but nobody asked for that one to wait.
+        if (cancel) dao.removeSaved(HELD + id) else dao.save(SavedValue(HELD + id, ""))
+        dao.task(task.copy(state = if (cancel) "CANCELLED" else "PAUSED", message = if (cancel) "취소됨 · 완료된 파일과 복구 가능한 임시 파일은 보존됩니다." else PAUSED_BY_USER))
         val active = running
         if (active != null && active.first == id) {
             active.second.cancel(); active.second.join()
@@ -107,8 +109,11 @@ class OperationEngine(
     suspend fun resume(id: String) {
         val task = dao.task(id) ?: return
         if (task.state in listOf("RUNNING", "COMPLETE", "CANCELLED")) return
+        dao.removeSaved(HELD + id)
         dao.task(task.copy(state = "QUEUED", failed = 0, message = "중단된 항목의 상태를 확인합니다."))
     }
+    /** True when the user paused [task], as opposed to it being cut off by the system or a restart. */
+    suspend fun heldByUser(task: FileTask) = dao.saved(HELD + task.id) != null || task.message == PAUSED_BY_USER
     suspend fun needsNetwork(id: String): Boolean {
         val task = dao.task(id) ?: return false
         val data = payload(task)
@@ -166,7 +171,7 @@ class OperationEngine(
                         "BACKUP" -> {
                             val source = decodeLocation(target)
                             requireDestination(source, requireNotNull(destination))
-                            transfer(task.id, source, destination.child(source.path.substringAfterLast('/').ifEmpty { "백업" }), ConflictPolicy.MERGE, false, onProgress)
+                            transfer(task.id, source, destination.child(source.path.substringAfterLast('/').ifEmpty { "백업" }), ConflictPolicy.MERGE, false, onProgress, backup = true)
                             true
                         }
                         "RENAME" -> {
@@ -242,7 +247,7 @@ class OperationEngine(
     }
 
     private suspend fun transfer(task: String, source: StorageLocation, requested: StorageLocation, policy: ConflictPolicy,
-                                 moving: Boolean, onProgress: (FileTask) -> Unit): Boolean {
+                                 moving: Boolean, onProgress: (FileTask) -> Unit, backup: Boolean = false): Boolean {
         if (source == requested) {
             // Moving onto itself changes nothing. A copy into its own folder needs a new name, which only RENAME gives.
             if (moving) return false
@@ -278,7 +283,8 @@ class OperationEngine(
         }
         val revision = decodeRevision(item.revision)
         // A folder being merged in place has already handed some children over, which changes its own timestamp.
-        if (item.phase != "MERGING" && !revision.matches(sourceEntry.revision)) throw StorageException(StorageError.CONFLICT, "작업 시작 후 원본이 변경되었습니다.")
+        // A backed-up folder keeps gaining files, and a resumed pass simply takes them along.
+        if (item.phase != "MERGING" && !(backup && sourceEntry.isDirectory) && !revision.matches(sourceEntry.revision)) throw StorageException(StorageError.CONFLICT, "작업 시작 후 원본이 변경되었습니다.")
         if (sourceEntry.isDirectory && moving && journalledTrashInside(source)) throw StorageException(StorageError.BUSY, "폴더 안의 기존 휴지통을 복원하거나 비운 뒤 이동해 주세요.")
         val sameStorage = moving && source.sourceId == destination.sourceId
         // Within one storage a merge moves each child by name instead of copying and hashing the whole tree.
@@ -313,15 +319,18 @@ class OperationEngine(
             } else if (item.phase == "PLANNED" && policy != ConflictPolicy.MERGE) {
                 throw StorageException(StorageError.CONFLICT, "대상 폴더가 다른 작업에서 생성되었습니다.")
             }
-            val children = src.list(source)
+            // The app's own trash and partial files sit beside the files they belong to. A copy leaves them behind;
+            // a move would carry them into the trash with the folder, so it waits until they are cleared.
+            val listed = src.list(source)
+            val children = if (moving) listed else listed.filterNot { isManagedName(it.name) }
             if (children.any { it.accessError != null }) throw StorageException(StorageError.ACCESS, "읽지 못하는 하위 항목이 있습니다. 원본 폴더를 보존했습니다.")
             if (children.any { isManagedName(it.name) }) throw StorageException(StorageError.BUSY, "폴더 안의 휴지통 또는 임시 작업을 정리한 뒤 다시 시도해 주세요.")
             val snapshot = children.associate { it.name to it.revision }
             var all = true
             // Copy first, then trash the complete original tree only if every child was verified.
             // A folder link inside the tree is not followed (it can loop or reach outside the folder), so the folder stays partial.
-            for (child in children) if (child.isLinkedDirectory || !transfer(task, child.location, destination.child(child.name), policy, false, onProgress)) all = false
-            val after = src.list(source)
+            for (child in children) if (child.isLinkedDirectory || !transfer(task, child.location, destination.child(child.name), policy, false, onProgress, backup)) all = false
+            val after = src.list(source).let { entries -> if (moving) entries else entries.filterNot { isManagedName(it.name) } }
             if (after.size != snapshot.size || after.any { snapshot[it.name]?.matches(it.revision) != true }) throw StorageException(StorageError.CONFLICT, "원본 폴더 내용이 변경되었습니다. 원본을 보존했습니다.")
             if (moving && all) {
                 verifyCopiedTree(task, source, destination, dao.items(task).filter { it.stage.isNotEmpty() })
@@ -762,6 +771,8 @@ class OperationEngine(
     }
 
     companion object {
+        private const val HELD = "held:"
+        private const val PAUSED_BY_USER = "일시정지됨"
         private val managedName = Regex("\\.fileexplorer-(?:trash-)?[a-f0-9-]{36}(?:\\.part)?")
         fun isManagedName(name: String) = managedName.matches(name)
         fun requireDestination(source: StorageLocation, destination: StorageLocation) {

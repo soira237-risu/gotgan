@@ -908,7 +908,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
             try {
                 graph.ready.await()
                 val current = graph.backups.rules.value.firstOrNull { it.id == rule.id } ?: rule
-                if (graph.backups.run(graph.operations, current) == null) { inform("이전 백업이 아직 진행 중입니다."); return@launch }
+                if (graph.backups.run(graph.operations, current, byUser = true) == null) { inform("이전 백업이 아직 진행 중입니다."); return@launch }
                 TransferScheduler.schedule(getApplication(), true)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { notice(readableError(e)) }
