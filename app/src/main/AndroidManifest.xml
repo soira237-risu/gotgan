@@ -31,6 +31,10 @@
         <service android:name="androidx.work.impl.foreground.SystemForegroundService" android:foregroundServiceType="dataSync" tools:node="merge" />
         <receiver android:name=".operations.TransferActionReceiver" android:exported="false" />
         <receiver android:name=".playback.PlaybackActionReceiver" android:exported="false" />
+        <receiver android:name=".widget.HomeWidgetProvider" android:label="@string/app_name" android:exported="false">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_places_info" />
+        </receiver>
         <service android:name=".viewer.PdfService" android:process=":pdf" android:isolatedProcess="true" android:exported="false" />
         <service android:name=".playback.PlaybackService" android:foregroundServiceType="mediaPlayback" android:exported="true">
             <intent-filter><action android:name="androidx.media3.session.MediaSessionService" /></intent-filter>

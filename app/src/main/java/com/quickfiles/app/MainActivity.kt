@@ -58,6 +58,12 @@ class MainActivity : ComponentActivity() {
         if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 100)
     }
 
+    override fun onStop() {
+        super.onStop()
+        // Favorites, recent folders and free space may have changed while the app was open.
+        com.quickfiles.app.widget.HomeWidget.refresh(this)
+    }
+
     override fun onDestroy() {
         // The models outlive this Activity; the prompt must not keep it alive.
         models.forEach { if (it.unlocker === ownerPrompt) it.unlocker = null }
