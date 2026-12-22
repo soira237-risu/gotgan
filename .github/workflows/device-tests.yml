@@ -42,4 +42,4 @@ jobs:
         if: always()
         run: |
           cat app/build/device-tests/PickerProbeDeviceTest.txt || true
-          grepXapp/build/device-tests/logcat.txt | sed -E 's/^.* (PROBE|SHOT) *: /\1 /' || true
+          grep -E ' (PROBE|SHOT) *:' app/build/device-tests/logcat.txt | sed -E 's/^.* (PROBE|SHOT) *: /\1 /' || true
