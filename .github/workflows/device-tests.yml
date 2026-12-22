@@ -36,7 +36,9 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: |
+            adb shell settings put global hide_error_dialogs 1
             adb shell wm size 720x1600 && adb shell wm density 280
+            sleep 60
             .github/device-tests/run.sh PickerProbeDeviceTest
       - name: Probe output
         if: always()
