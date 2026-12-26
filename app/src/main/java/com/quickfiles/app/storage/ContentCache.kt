@@ -184,7 +184,7 @@ class ContentCache(private val root: File, private val kept: (StorageLocation) -
                         try {
                             if (!file.exists()) {
                                 try {
-                                    retryRead { provider.openRead(entry.location, blockStart, entry.revision).use { h ->
+                                    retryRead { provider.openRead(entry.location, blockStart, entry.revision, blockLength.toLong()).use { h ->
                                         val bytes = h.stream.readAtMost(blockLength)
                                         if (bytes.size != blockLength) throw StorageException(StorageError.NETWORK, "파일 범위를 끝까지 읽지 못했습니다.")
                                         mutex.withLock { reserve(bytes.size.toLong(), limit); file.writeBytes(bytes) }

@@ -74,10 +74,10 @@ data class TextDocument(val bytes: ByteArray, val complete: Boolean, val revisio
         suspend fun read(provider: StorageProvider, entry: FileEntry, maximum: Int = CHUNK, cp949: Boolean = false, offset: Long = 0, expected: Revision? = null, encodingName: String? = null): TextDocument = retryRead { withContext(Dispatchers.IO) {
             val revision = provider.stat(entry.location).revision
             if (expected != null && !expected.matches(revision)) throw StorageException(StorageError.CONFLICT, "읽는 동안 파일이 변경되었습니다. 다시 열어 주세요.")
-            val handle = try { provider.openRead(entry.location, offset, revision) }
+            val handle = try { provider.openRead(entry.location, offset, revision, maximum + 1L) }
             catch (e: StorageException) {
                 if (offset <= 0 || e.kind != StorageError.UNSUPPORTED) throw e
-                val full = provider.openRead(entry.location, 0, revision)
+                val full = provider.openRead(entry.location, 0, revision, offset + maximum + 1L)
                 try {
                     var left = offset; val buffer = ByteArray(128 * 1024)
                     while (left > 0) { ensureActive(); val n = full.stream.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt()); if (n < 0) throw StorageException(StorageError.CONFLICT, "파일 크기가 변경되었습니다."); left -= n }

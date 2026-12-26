@@ -299,7 +299,7 @@ internal class RangedBlocks(private val provider: StorageProvider, private val e
     private fun block(start: Long): ByteArray = blocks[start] ?: run {
         val want = minOf(block, length - start).toInt()
         if (fetched + want > budget) throw OverBudget()
-        val bytes = runBlocking { provider.openRead(entry.location, start, entry.revision).use { it.stream.readAtMost(want) } }
+        val bytes = runBlocking { provider.openRead(entry.location, start, entry.revision, want.toLong()).use { it.stream.readAtMost(want) } }
         fetched += bytes.size
         blocks[start] = bytes
         if (blocks.size > kept) blocks.remove(blocks.keys.first())

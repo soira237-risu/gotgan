@@ -132,6 +132,20 @@ interface StorageProvider {
     }
 }
 
+/** A provider that can ask its server for only the bytes a caller is going to read. */
+interface BoundedReads {
+    /** Like [StorageProvider.openRead] at [offset], for a caller that reads at most [length] bytes; the stream may still hold more. */
+    suspend fun openBoundedRead(location: StorageLocation, offset: Long, expected: Revision?, length: Long): ReadHandle
+}
+
+/**
+ * Opens [location] at [offset] for a caller that reads at most [length] bytes, so a server can send just those.
+ * Other providers read on to the end as before. A separate capability rather than an interface default, because a
+ * `StorageProvider by inner` wrapper would forward a default straight to `inner` and skip the wrapper's own openRead.
+ */
+suspend fun StorageProvider.openRead(location: StorageLocation, offset: Long, expected: Revision?, length: Long): ReadHandle =
+    if (this is BoundedReads) openBoundedRead(location, offset, expected, length) else openRead(location, offset, expected)
+
 interface WritableStorageProvider : StorageProvider {
     suspend fun createDirectory(location: StorageLocation)
     suspend fun put(location: StorageLocation, length: Long?, input: () -> InputStream, expected: Revision? = null, createOnly: Boolean = true, progress: (Long) -> Unit = {})
