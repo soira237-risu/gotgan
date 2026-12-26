@@ -1,6 +1,8 @@
 package com.quickfiles.app.storage
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -14,6 +16,8 @@ class MediaThumbnailsTest {
 
     private class Counting(val inner: StorageProvider) : StorageProvider by inner {
         val offsets = mutableListOf<Long>()
+        var stats = 0
+        override suspend fun stat(location: StorageLocation): FileEntry { stats++; return inner.stat(location) }
         override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle {
             offsets += offset; return inner.openRead(location, offset, expected)
         }
@@ -87,5 +91,51 @@ class MediaThumbnailsTest {
         assertEquals(2, MediaThumbnails.sampleSize(1280, 720, 320))
         assertEquals(8, MediaThumbnails.sampleSize(3000, 3000, 320))
         assertEquals(1, MediaThumbnails.sampleSize(100, 100, 320))
+    }
+
+    private fun server(name: String, source: String = "nas") =
+        FileEntry(StorageLocation(source, "media/$name"), name, isDirectory = false, size = 50L * 1024 * 1024, modified = 1_700_000_000_000, etag = "\"v1\"")
+
+    /** A tile whose thumbnail is kept reads it from disk with no download slot free and no provider call. */
+    @Test fun keptThumbnailNeedsNoSlotAndNoNetwork() = runBlocking {
+        val folder = temp.newFolder("thumbs"); val thumbs = MediaThumbnails(folder)
+        val provider = Counting(LocalStorageProvider(temp.newFolder("phone")) { true })
+        val video = server("clip.mp4"); val photo = server("shot.jpg")
+        val kept = File(folder, MediaThumbnails.key(video, 320) + ".jpg").apply { writeBytes(byteArrayOf(1, 2, 3)); setLastModified(1_000_000_000_000) }
+        File(folder, MediaThumbnails.key(photo, 320) + ".jpg").writeBytes(byteArrayOf(4))
+        // Both download slots are held by long remote reads; the kept tiles must not wait for either.
+        val slots = Semaphore(2); slots.acquire(); slots.acquire()
+        val hit = withTimeout(1000) { thumbs.cached(video) }
+        assertEquals(kept, (hit as MediaThumbnails.Saved.Hit).file)
+        assertTrue("a hit keeps the file from being pruned first", kept.lastModified() > 1_000_000_000_000)
+        assertEquals(kept, withTimeout(1000) { thumbs.thumbnail(provider, video) })
+        assertTrue(withTimeout(1000) { thumbs.cached(photo) } is MediaThumbnails.Saved.Hit)
+        assertEquals(0, slots.availablePermits)
+        assertEquals(0, provider.stats); assertTrue(provider.offsets.isEmpty())
+        // Another version of the same file, or another tile size, has nothing kept yet.
+        assertNull(thumbs.cached(video.copy(etag = "\"v2\"")))
+        assertNull(thumbs.cached(video, size = 640))
+    }
+
+    /** A remembered miss ends the tile at once too, so it never queues for a download that would fail again. */
+    @Test fun rememberedMissIsKnownWithoutNetwork() = runBlocking {
+        val folder = temp.newFolder("thumbs"); val thumbs = MediaThumbnails(folder)
+        val provider = Counting(LocalStorageProvider(temp.newFolder("phone")) { true })
+        val video = server("broken.mkv")
+        File(folder, MediaThumbnails.key(video, 320) + ".none").createNewFile()
+        assertEquals(MediaThumbnails.Saved.Miss, withTimeout(1000) { thumbs.cached(video) })
+        assertNull(thumbs.thumbnail(provider, video))
+        assertEquals(0, provider.stats); assertTrue(provider.offsets.isEmpty())
+        assertNull("nothing on disk is not a miss", thumbs.cached(server("new.mp4")))
+    }
+
+    /** Vault files never use a kept thumbnail, even if one is on disk under their key. */
+    @Test fun vaultFilesNeverUseKeptThumbnails() = runBlocking {
+        val folder = temp.newFolder("thumbs"); val thumbs = MediaThumbnails(folder)
+        val locked = server("secret.mp4", source = VAULT_SOURCE)
+        File(folder, MediaThumbnails.key(locked, 320) + ".jpg").writeBytes(byteArrayOf(1))
+        File(folder, MediaThumbnails.key(server("secret.jpg", source = VAULT_SOURCE), 320) + ".none").createNewFile()
+        assertNull(thumbs.cached(locked))
+        assertNull(thumbs.cached(server("secret.jpg", source = VAULT_SOURCE)))
     }
 }

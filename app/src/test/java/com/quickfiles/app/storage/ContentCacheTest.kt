@@ -140,6 +140,29 @@ class ContentCacheTest {
         assertTrue(onDisk() <= limit)
         assertEquals(3, folder.walkTopDown().count { it.isFile })
     }
+    @Test fun openingAFileWithoutAStrongEtagStatsOnceBeforeAndOnceAfterTheDownload() = runBlocking {
+        // SMB, SFTP and weak-ETag WebDAV: the channel downloads the whole file, so every stat is a network round trip.
+        val bytes = BytesProvider(ByteArray(5000) { 9 })
+        var stats = 0
+        val provider = object : StorageProvider by bytes {
+            override suspend fun stat(location: StorageLocation) = bytes.stat(location).copy(etag = null).also { stats++ }
+        }
+        val cache = ContentCache(temp.newFolder()) { 4 * 1024 * 1024L }
+        val entry = provider.stat(StorageLocation("smb", "book.zip"))
+        stats = 0
+        cache.channel(provider, entry).use { assertEquals(10, it.read(ByteBuffer.allocate(10))) }
+        assertEquals("Uncached: one stat to open and one change check after the download", 2, stats)
+        assertEquals(listOf(0L), bytes.offsets)
+        stats = 0
+        cache.channel(provider, entry).use { assertEquals(10, it.read(ByteBuffer.allocate(10))) }
+        assertEquals("Cached: only the stat that finds the version", 1, stats)
+        assertEquals("The cached copy is read without downloading again", listOf(0L), bytes.offsets)
+        bytes.version++
+        stats = 0
+        cache.channel(provider, entry).use { assertEquals(10, it.read(ByteBuffer.allocate(10))) }
+        assertEquals("A changed file is downloaded again", listOf(0L, 0L), bytes.offsets)
+        assertEquals(2, stats)
+    }
     private class BytesProvider(val bytes: ByteArray) : StorageProvider {
         var version = 1; var noRange = false; val offsets = mutableListOf<Long>()
         override suspend fun list(location: StorageLocation) = emptyList<FileEntry>()

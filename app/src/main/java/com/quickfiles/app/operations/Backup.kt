@@ -100,7 +100,8 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         // Android 12+ refuses a foreground service while the app is in the background. The pass then runs as an ordinary
         // worker; if the system stops it before it finishes, the next run resumes it.
         try { setForeground(getForegroundInfo()) } catch (_: IllegalStateException) {}
-        graph.operations.drain { task -> applicationContext.getSystemService(NotificationManager::class.java).notify(TransferScheduler.NOTIFICATION, TransferScheduler.notification(applicationContext, task)) }
+        val throttle = ProgressThrottle()
+        graph.operations.drain { task -> if (throttle.allow(task.id, task.state)) applicationContext.getSystemService(NotificationManager::class.java).notify(TransferScheduler.NOTIFICATION, TransferScheduler.notification(applicationContext, task)) }
         return Result.success()
     }
 }
