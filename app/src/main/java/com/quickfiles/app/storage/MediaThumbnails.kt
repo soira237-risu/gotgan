@@ -30,7 +30,9 @@ import kotlin.coroutines.coroutineContext
  * Remote photos use the preview the camera embedded in the first few hundred KiB when it is sharp enough,
  * and download the original only once, when allowed, to make a thumbnail that is kept afterwards.
  */
-class MediaThumbnails(private val root: File, private val maximum: Long = 64 * MIB) {
+class MediaThumbnails(private val root: File, private val maximum: Long = 64 * MIB,
+    /** Reads a remote photo's embedded preview from the start of the file; tests replace the EXIF reader. */
+    private val probe: ((InputStream, Int) -> Bitmap?)? = null) {
     /** Full-resolution photo decodes at once; each can briefly hold tens of MB. */
     private val decodes = Semaphore(3)
     /** Thrown when a policy, not the file, kept a thumbnail from being made; nothing is remembered as a miss. */
@@ -56,9 +58,15 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
                     ?: decodes.withPermit { decodeFile(file, size) }
             } else {
                 val length = entry.size
-                val preview = if (provider.capabilities.rangedRead && length != null && FileFormats.extension(entry.name) in EXIF_PREVIEW)
-                    RangedStream(RangedBlocks(provider, entry, length, budget = EXIF_BUDGET, block = 64 * 1024L, kept = 4), length).use { stream -> embedded({ ExifInterface(stream) }, size) }
-                else null
+                // A version already probed without a usable preview goes straight to the download decision on later views.
+                val noPreview = File(root, "${key(entry, size)}.noexif")
+                val preview = if (provider.capabilities.rangedRead && length != null && FileFormats.extension(entry.name) in EXIF_PREVIEW && !noPreview.exists()) {
+                    val stream = RangedStream(RangedBlocks(provider, entry, length, budget = EXIF_BUDGET, block = 64 * 1024L, kept = 4), length)
+                    stream.use { (probe ?: { s, n -> embedded({ ExifInterface(s) }, n) })(it, size) }.also { found ->
+                        // Only a probe whose reads all answered says something about the file; a failed read or a cancel may not.
+                        if (found == null && stream.failure == null) { coroutineContext.ensureActive(); runCatching { noPreview.createNewFile() } }
+                    }
+                } else null
                 preview ?: run {
                     if (!fullAllowed(length)) throw Skipped()
                     original().use { lease -> decodes.withPermit { decodeFile(lease.file, size) } }
@@ -237,10 +245,12 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
 internal class RangedStream(private val blocks: RangedBlocks, private val length: Long) : InputStream() {
     private var position = 0L
     private var mark = 0L
+    /** A read error other than the budget running out; EXIF readers swallow it, so it is kept here. */
+    var failure: Exception? = null; private set
     override fun read(): Int { val one = ByteArray(1); return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xff }
     override fun read(b: ByteArray, off: Int, len: Int): Int {
         if (len == 0) return 0
-        val n = blocks.readAt(position, b, off, len)
+        val n = try { blocks.readAt(position, b, off, len) } catch (e: Exception) { if (e !is RangedBlocks.OverBudget) failure = e; throw e }
         if (n > 0) position += n
         return n
     }
@@ -266,6 +276,7 @@ internal class RangedMediaSource(provider: StorageProvider, entry: FileEntry, pr
  */
 internal class RangedBlocks(private val provider: StorageProvider, private val entry: FileEntry, private val length: Long,
     private val budget: Long = MediaThumbnails.REMOTE_BUDGET, private val block: Long = 256 * 1024L, private val kept: Int = 8) {
+    class OverBudget : IOException("thumbnail read budget exceeded")
     private val blocks = LinkedHashMap<Long, ByteArray>(kept, .75f, true)
     var fetched = 0L; private set
 
@@ -287,7 +298,7 @@ internal class RangedBlocks(private val provider: StorageProvider, private val e
 
     private fun block(start: Long): ByteArray = blocks[start] ?: run {
         val want = minOf(block, length - start).toInt()
-        if (fetched + want > budget) throw IOException("thumbnail read budget exceeded")
+        if (fetched + want > budget) throw OverBudget()
         val bytes = runBlocking { provider.openRead(entry.location, start, entry.revision).use { it.stream.readAtMost(want) } }
         fetched += bytes.size
         blocks[start] = bytes
