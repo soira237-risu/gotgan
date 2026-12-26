@@ -1,5 +1,8 @@
 package com.quickfiles.app.storage
 
+import com.hierynomus.mserref.NtStatus
+import com.hierynomus.mssmb2.SMB2MessageCommandCode
+import com.hierynomus.mssmb2.SMBApiException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -14,6 +17,16 @@ import java.util.UUID
  */
 class SmbProviderTest {
     private val url = System.getenv("GOTGAN_SMB_URL")
+
+    @Test fun listingAFileIsUnsupportedWithoutChangingOtherMappings() {
+        fun failure(status: NtStatus) = SmbProvider.listFailure(SMBApiException(status.value, SMB2MessageCommandCode.SMB2_CREATE, null)) as StorageException
+        assertEquals(StorageError.UNSUPPORTED, failure(NtStatus.STATUS_NOT_A_DIRECTORY).kind)
+        assertEquals("폴더가 아닙니다.", failure(NtStatus.STATUS_NOT_A_DIRECTORY).message)
+        assertEquals(StorageError.NOT_FOUND, failure(NtStatus.STATUS_OBJECT_NAME_NOT_FOUND).kind)
+        assertEquals(StorageError.ACCESS, failure(NtStatus.STATUS_ACCESS_DENIED).kind)
+        // Reads keep the shared mapping: callers read UNSUPPORTED from openRead as "no range support".
+        assertEquals(StorageError.INVALID_RESPONSE, (SmbProvider.mapped(SMBApiException(NtStatus.STATUS_NOT_A_DIRECTORY.value, SMB2MessageCommandCode.SMB2_CREATE, null)) as StorageException).kind)
+    }
 
     @Test fun browsesReadsAndWritesAgainstARealShare() = runBlocking {
         assumeTrue("GOTGAN_SMB_URL not set", url != null)
@@ -33,6 +46,9 @@ class SmbProviderTest {
             val entry = smb.list(folder).single()
             assertEquals("영상 1.bin", entry.name); assertEquals(bytes.size.toLong(), entry.size)
             assertEquals("Listing and stat must agree on the version", entry.revision, smb.stat(target).revision)
+            // Listing a file or a missing folder is refused by the directory open itself, with no stat first.
+            assertEquals(StorageError.UNSUPPORTED, (runCatching { smb.list(target) }.exceptionOrNull() as StorageException).kind)
+            assertEquals(StorageError.NOT_FOUND, (runCatching { smb.list(folder.child("없음")) }.exceptionOrNull() as StorageException).kind)
             assertNotNull(entry.revision.strongEtag)
             assertArrayEquals(bytes, smb.openRead(target).use { it.stream.readBytes() })
             assertArrayEquals(bytes.copyOfRange(650_000, bytes.size), smb.openRead(target, 650_000, entry.revision).use { it.stream.readBytes() })
