@@ -56,7 +56,7 @@ jobs:
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" > /dev/null
 
       - name: ${{ matrix.name }}
-        run: ./gradlew ${{ matrix.tasks }} --stacktrace
+        run: ./gradlew ${{ matrix.tasks }} --max-workers=4 --stacktrace
 
       - name: Reports
         if: always() && matrix.reports
