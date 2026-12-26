@@ -109,7 +109,10 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           # Same 411 dp wide screen as a Pixel 6 with fewer pixels: the emulator renders in software.
+          # The runner can report the boot done while adb still sees the device as offline; in 3 of 20
+          # measured jobs that failed the job before any test ran. Wait until adb really reaches it.
           script: |
+            adb wait-for-device && timeout 120 sh -c 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = 1 ]; do sleep 2; adb wait-for-device; done'
             adb shell wm size 720x1600 && adb shell wm density 280
             .github/device-tests/run.sh "$TESTS"
 
