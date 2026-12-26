@@ -31,7 +31,9 @@ fi
 [[ -n "$classes" ]] || { echo "::error::No device test classes selected"; exit 1; }
 
 # Root (emulator images allow it) lets us dump the stacks of a hung test; a phone simply says no.
-adb root >/dev/null 2>&1 && adb wait-for-device
+# Restarting adbd as root leaves the emulator offline until adb reconnects, and adb wait-for-device
+# gives up at once on an offline device, so wait the same way as after boot.
+adb root >/dev/null 2>&1; .github/device-tests/wait-for-device.sh || exit 1
 adb install -r -t -g app/build/outputs/apk/debug/app-debug.apk || exit 1
 adb install -r -t -g app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk || exit 1
 # Device tests browse shared storage like the user would; grant what the app asks for at first start.
