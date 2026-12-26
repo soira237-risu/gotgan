@@ -252,6 +252,7 @@ class OperationEngine(
         val dest = writer(requested.sourceId)
         val id = stableId(task, source.encode() + requested.encode())
         var item = dao.item(id)
+        val plannedNow = item == null
         if (item?.phase == "DONE") return true
         if (item?.phase == "STAGE_CONFLICT") throw StorageException(StorageError.CONFLICT, "임시 파일 이름이 충돌한 작업입니다. 기존 항목을 보존했습니다. 새 작업으로 다시 시도해 주세요.")
         val sourceEntry = src.find(source)
@@ -346,7 +347,9 @@ class OperationEngine(
             // A stage verified by this run was just read back in full; only a stage verified by an earlier run needs reading again.
             val verifiedNow = item.phase != "VERIFIED"
             if (verifiedNow) {
-                val oldStage = dest.find(stage)
+                // The stage name is new to this task and recorded before any write, so a stage planned in this run cannot be there yet;
+                // a foreign file at that name is still refused by the create-only put below and marked STAGE_CONFLICT.
+                val oldStage = if (plannedNow) null else dest.find(stage)
                 var resumeOffset = 0L
                 val hash = MessageDigest.getInstance("SHA-256")
                 if (oldStage != null) {
