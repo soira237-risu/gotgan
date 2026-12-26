@@ -386,7 +386,8 @@ internal fun FileActions(state: ExplorerState, model: ExplorerViewModel, command
 @Composable
 private fun BackupSettings(model: ExplorerViewModel) {
     val rules by model.backups.collectAsStateWithLifecycle()
-    val tasks by model.graph.dao.tasks().collectAsStateWithLifecycle(emptyList())
+    // Room makes a new Flow per call; remembering it keeps a recomposition from restarting the query.
+    val tasks by remember(model) { model.graph.dao.tasks() }.collectAsStateWithLifecycle(emptyList())
     GroupCard(Modifier.testTag("backup-settings")) {
         if (rules.isEmpty()) Text("휴대폰 폴더를 연 뒤 더보기 메뉴의 ‘이 폴더 자동 백업’으로 서버 폴더를 고르면, 새 파일을 와이파이에서 ${com.quickfiles.app.operations.BackupScheduler.INTERVAL_HOURS}시간마다 올립니다. 서버나 휴대폰의 파일은 지우지 않습니다.",
             Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
