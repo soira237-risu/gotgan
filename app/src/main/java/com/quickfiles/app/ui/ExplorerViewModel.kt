@@ -135,7 +135,13 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     private var handing: Job? = null
     private var handoffGeneration = 0
     private val textHistory = mutableListOf<Long>()
-    private class Relist(val location: StorageLocation, val quiet: Boolean, val ifChanged: Boolean = false)
+    /** [fromChange]: asked for by a finished file operation, so paced by [changePacer]; other relists go at once. */
+    private class Relist(val location: StorageLocation, val quiet: Boolean, val ifChanged: Boolean = false, val fromChange: Boolean = false)
+    /** A copy announces the folder once per file; re-reading it per file costs O(N²) stats, so these start at most every 750 ms. */
+    private val changePacer = ChangePacer(750)
+    /** The same for removable volumes' free space, re-read on Main at most once a second, the last after the burst. */
+    private val volumePacer = ChangePacer(1_000)
+    private var volumeRefresh: Job? = null
     /** A phone folder's own modified time when its cached listing was read; a folder that still shows it needs no relist. */
     private val folderStamps = HashMap<String, Long>()
     private suspend fun folderStamp(source: StorageProvider, location: StorageLocation): Long? =
@@ -164,12 +170,17 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
             // Collect quickly so a burst of changes never fills the engine's buffer; the listing itself is conflated below.
             graph.operations.changed.collect { location ->
                 folders.remove(location.key)
-                if (isVolumeSource(location.sourceId)) graph.repository.volumes.refresh()
-                if (state.value.location == location) relists.trySend(Relist(location, quiet = false))
+                if (isVolumeSource(location.sourceId) && volumeRefresh?.isActive != true)
+                    volumeRefresh = viewModelScope.launch { delay(volumePacer.wait()); graph.repository.volumes.refresh() }
+                if (state.value.location == location) relists.trySend(Relist(location, quiet = false, fromChange = true))
             }
         }
         viewModelScope.launch {
-            for (request in relists) {
+            for (next in relists) {
+                var request = next
+                if (state.value.location != request.location) continue
+                // Whatever arrived while waiting is newer and replaces this request, as the conflated channel would.
+                if (request.fromChange) { val wait = changePacer.wait(); if (wait > 0) { delay(wait); relists.tryReceive().getOrNull()?.let { request = it } } }
                 if (state.value.location != request.location) continue
                 val generation = browseGeneration
                 try {
