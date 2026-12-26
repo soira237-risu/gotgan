@@ -495,19 +495,22 @@ class OperationEngine(
         }
         val dir = StorageLocation(record.source, record.directory)
         val payload = StorageLocation(record.source, record.payloadPath)
+        // A container made on this call can't hold the payload yet; only a resumed one is looked into.
+        var createdNow = false
         if (record.state == "PREPARING") {
             if (w.find(dir) != null) throw StorageException(StorageError.CONFLICT, "휴지통 생성 결과를 확정할 수 없습니다. 원본을 보존했습니다.")
             w.createDirectory(dir)
             val metadata = JSONObject().put("owner", "com.quickfiles.app.trash.v1").put("id", record.id).put("source", record.source)
                 .put("original", record.original).put("deleted", record.deleted).put("directory", record.isDirectory).toString().toByteArray()
             w.put(dir.child("owner.json"), metadata.size.toLong(), { ByteArrayInputStream(metadata) })
-            record = record.copy(state = "READY"); dao.trash(record)
+            record = record.copy(state = "READY"); dao.trash(record); createdNow = true
         }
         verifyTrashOwner(w, record)
-        if (original != null && w.find(payload) == null) {
+        val payloadThere = !createdNow && w.find(payload) != null
+        if (original != null && !payloadThere) {
             if (expectedHash != null && digest(w, location, expected) != expectedHash) throw StorageException(StorageError.CONFLICT, "휴지통 이동 전 원본 내용이 달라졌습니다. 원본을 보존했습니다.")
             w.move(location, payload, decodeRevision(record.revision))
-        } else if (original != null || w.find(payload) == null) {
+        } else if (original != null || !payloadThere) {
             throw StorageException(StorageError.CONFLICT, "휴지통 이동 결과가 불확실합니다. 영구 삭제하지 않았습니다.")
         }
         record = record.copy(state = "TRASHED"); dao.trash(record)

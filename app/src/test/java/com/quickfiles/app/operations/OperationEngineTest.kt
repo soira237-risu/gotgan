@@ -148,6 +148,49 @@ class OperationEngineTest {
         engine().drain(); assertEquals("FAILED", journal.task(purge)!!.state)
         assertEquals("verified original", phone.text(trash.payloadPath))
     }
+    /** Counts the engine's own looks for a trash payload and its read-backs of the trash's owner.json. */
+    private inner class TrashLooks : WritableStorageProvider by phone {
+        var contentStats = 0; var ownerReads = 0
+        override suspend fun stat(location: StorageLocation): FileEntry { if (location.path.endsWith("/content")) contentStats++; return phone.stat(location) }
+        override suspend fun openRead(location: StorageLocation): ReadHandle { if (location.path.endsWith("/owner.json")) ownerReads++; return phone.openRead(location) }
+    }
+    @Test fun freshTrashReadsOwnerBackButDoesNotLookForAPayloadItJustMadeRoomFor() = runBlocking {
+        seed(); val looks = TrashLooks()
+        val engine = OperationEngine(journal, { if (it == "phone") looks else nas }, recordError = { _, _, _ -> })
+        val task = engine.enqueue("TRASH", listOf(source())); engine.drain()
+        assertEquals("COMPLETE", journal.task(task)!!.state)
+        assertEquals(0, looks.contentStats); assertEquals(1, looks.ownerReads)
+        val trash = journal.trashRows.values.single(); assertEquals("TRASHED", trash.state)
+        assertEquals("verified original", phone.text(trash.payloadPath)); assertFalse(phone.nodes.containsKey("input.txt"))
+    }
+    @Test fun resumedTrashLooksForThePayloadOnceBeforeMovingIn() = runBlocking {
+        seed(); phone.denyMove = true
+        val task = engine().enqueue("TRASH", listOf(source())); engine().drain()
+        assertEquals("FAILED", journal.task(task)!!.state); assertEquals("READY", journal.trashRows.values.single().state)
+        phone.denyMove = false; val looks = TrashLooks()
+        val engine = OperationEngine(journal, { if (it == "phone") looks else nas }, recordError = { _, _, _ -> })
+        engine.resume(task); engine.drain()
+        assertEquals("COMPLETE", journal.task(task)!!.state)
+        assertEquals(1, looks.contentStats); assertEquals(1, looks.ownerReads)
+        val trash = journal.trashRows.values.single(); assertEquals("TRASHED", trash.state)
+        assertEquals("verified original", phone.text(trash.payloadPath)); assertFalse(phone.nodes.containsKey("input.txt"))
+    }
+    @Test fun resumedTrashRefusesATamperedOwnerMarker() = runBlocking {
+        seed(); phone.denyMove = true
+        val task = engine().enqueue("TRASH", listOf(source())); engine().drain()
+        val trash = journal.trashRows.values.single()
+        phone.file(trash.directory + "/owner.json", "{}"); phone.denyMove = false
+        engine().resume(task); engine().drain()
+        assertEquals("FAILED", journal.task(task)!!.state)
+        assertEquals("verified original", phone.text("input.txt")); assertFalse(phone.nodes.containsKey(trash.payloadPath))
+    }
+    @Test fun preparedTrashWhoseOriginalVanishedStillRefusesToCallItTrashed() = runBlocking {
+        val directory = ".fileexplorer-trash-gone"
+        journal.trash(TrashItem("gone", "phone", "gone.txt", directory, "$directory/content", "gone.txt", Revision().encode(), false))
+        val error = runCatching { engine().trash(StorageLocation("phone", "gone.txt"), "gone") }.exceptionOrNull()
+        assertEquals(StorageError.CONFLICT, (error as StorageException).kind)
+        assertEquals("READY", journal.trash("gone")!!.state); assertFalse(phone.nodes.containsKey("$directory/content"))
+    }
     @Test fun mergeCopiesUniqueFilesButPreservesCollidingFilesAndMoveSource() = runBlocking {
         phone.folder("tree"); phone.file("tree/a.txt", "a"); phone.file("tree/b.txt", "b")
         nas.folder("out"); nas.folder("out/tree"); nas.file("out/tree/a.txt", "existing")
