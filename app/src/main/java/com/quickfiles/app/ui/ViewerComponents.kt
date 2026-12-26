@@ -81,8 +81,12 @@ internal fun TextDocumentView(preview: PreviewState, model: ExplorerViewModel) {
     LaunchedEffect(text, editing) { if (editing) delay(DRAFT_PUSH_MS); model.draft(if (editing) text else null, preview.entry.id) }
     val latestDraft by rememberUpdatedState(if (editing) text else null)
     DisposableEffect(model, preview.entry.id) { val id = preview.entry.id; onDispose { model.draft(latestDraft, id) } }
-    val lines by produceState<List<String>>(emptyList(), preview.decodedText, search) {
-        value = withContext(Dispatchers.Default) { preview.decodedText.lineSequence().flatMap { if (it.length > 4096) it.chunked(4096).asSequence() else sequenceOf(it) }.filter { search.isEmpty() || it.contains(search, true) }.toList() }
+    // Rows are split once per text; a search waits for a pause in typing, and a superseded scan stops at its next check.
+    val rows by produceState<List<String>?>(null, preview.decodedText) { value = withContext(Dispatchers.Default) { textRows(preview.decodedText) } }
+    val lines by produceState<List<String>>(emptyList(), rows, search) {
+        val all = rows ?: return@produceState
+        if (search.isNotEmpty()) delay(TEXT_SEARCH_DEBOUNCE_MS)
+        value = withContext(Dispatchers.Default) { searchTextRows(all, search) }
     }
     Column(Modifier.fillMaxSize()) {
         // Reading controls as one row of chips: encoding and wrap are choices, text size steps with A− / A＋.
