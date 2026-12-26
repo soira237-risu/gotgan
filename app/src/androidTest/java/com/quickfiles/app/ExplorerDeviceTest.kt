@@ -110,6 +110,8 @@ class ExplorerDeviceTest {
         } finally {
             compose.activityRule.scenario.onActivity { it.requestedOrientation = original }
         }
+        // Turning back recreates the activity once more; wait for its content before touching it.
+        compose.waitUntil(10_000) { runCatching { compose.onAllNodesWithTag("close-preview").fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false) }
         compose.onNodeWithTag("close-preview").performClick()
         compose.onNodeWithTag("folder-list").assertExists()
     }
