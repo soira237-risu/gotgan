@@ -2,6 +2,8 @@ package com.quickfiles.app.storage
 
 import com.quickfiles.app.viewer.TextDocument
 import kotlinx.coroutines.*
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.rules.TemporaryFolder
@@ -81,10 +83,12 @@ class ContentCacheTest {
             }
         }
     }
-    @Test fun retryBudgetIsSharedAndNeverRetriesAuthTlsOrCancellation() = runBlocking {
+    // Virtual time: the 1 s and 3 s pauses are checked without waiting 4 s for them.
+    @Test fun retryBudgetIsSharedAndNeverRetriesAuthTlsOrConflicts() = runTest {
         var calls = 0
         try { retryRead { retryRead { calls++; throw StorageException(StorageError.NETWORK, "temporary") } }; fail("Expected failure") } catch (_: StorageException) { }
         assertEquals(3, calls)
+        assertEquals("Retries wait 1 s, then 3 s", 4_000, currentTime)
         for (kind in listOf(StorageError.AUTH, StorageError.TLS, StorageError.CONFLICT)) {
             calls = 0
             try { retryRead { calls++; throw StorageException(kind, "no retry") } } catch (_: StorageException) { }
