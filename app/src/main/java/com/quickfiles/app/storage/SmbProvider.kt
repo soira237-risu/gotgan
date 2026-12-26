@@ -47,9 +47,10 @@ class SmbProvider(
     @Volatile private var share: DiskShare? = null
 
     override suspend fun list(location: StorageLocation): List<FileEntry> = smb { share ->
-        val path = path(location)
-        if (!share.getFileInformation(path).standardInformation.isDirectory) throw StorageException(StorageError.UNSUPPORTED, "폴더가 아닙니다.")
-        share.list(path).filter { it.fileName != "." && it.fileName != ".." }.map { item ->
+        // smbj opens the path as a directory (FILE_DIRECTORY_FILE), so the server itself refuses a file in that same open;
+        // a separate stat first would only add three round trips, even when smbj answers a repeat listing from its directory-lease cache.
+        val items = try { share.list(path(location)) } catch (e: SMBApiException) { throw listFailure(e) }
+        items.filter { it.fileName != "." && it.fileName != ".." }.map { item ->
             val directory = item.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L
             entry(location.child(item.fileName), item.fileName, directory, item.endOfFile, item.lastWriteTime.toEpochMillis(), item.changeTime.windowsTimeStamp)
         }
@@ -210,6 +211,10 @@ class SmbProvider(
     }
 
     companion object {
+        /** Listing a file fails with STATUS_NOT_A_DIRECTORY; only here is that "not a folder", so [mapped] stays unchanged for reads. */
+        internal fun listFailure(e: SMBApiException): Exception =
+            if (e.status == NtStatus.STATUS_NOT_A_DIRECTORY) StorageException(StorageError.UNSUPPORTED, "폴더가 아닙니다.", e) else mapped(e)
+
         fun mapped(e: Exception): Exception = when (e) {
             is StorageException, is CancellationException -> e
             is SMBApiException -> when (e.status) {
