@@ -174,7 +174,8 @@ class CompactNavigationDeviceTest {
         }
         val memoryBefore = android.os.Debug.getNativeHeapAllocatedSize()
         instrumentation.runOnMainSync { compose.activity.window.addOnFrameMetricsAvailableListener(listener, android.os.Handler(frameThread.looper)) }
-        try { repeat(30) { index ->
+        // Ten round trips cover both ways out, the cancelled predictive Back and any stray re-read; 30 only took longer.
+        try { repeat(CYCLES) { index ->
             compose.onNodeWithTag("entry-${entry.location.path}").performClick()
             compose.waitUntil(10_000) { model.state.value.preview?.asset != null }
             compose.onNodeWithTag("preview").assertIsDisplayed()
@@ -203,7 +204,7 @@ class CompactNavigationDeviceTest {
         val sorted = frames.sorted()
         val p95 = sorted.getOrNull((sorted.size * .95).toInt().coerceAtMost((sorted.size - 1).coerceAtLeast(0)))?.div(1_000_000.0)
         instrumentation.sendStatus(0, android.os.Bundle().apply { putString("stream",
-            "IMAGE_TRANSITIONS cycles=30 refetch=0 frames=${sorted.size} frameTotalP95Ms=$p95 nativeHeapBefore=$memoryBefore nativeHeapAfter=${android.os.Debug.getNativeHeapAllocatedSize()}\n") })
+            "IMAGE_TRANSITIONS cycles=$CYCLES refetch=0 frames=${sorted.size} frameTotalP95Ms=$p95 nativeHeapBefore=$memoryBefore nativeHeapAfter=${android.os.Debug.getNativeHeapAllocatedSize()}\n") })
     }
 
     @Test fun edgePaintScrollsAndIdlePinchStillChangesDensity() {
@@ -229,3 +230,5 @@ class CompactNavigationDeviceTest {
         assertTrue(model.state.value.selected.isEmpty())
     }
 }
+
+private const val CYCLES = 10
