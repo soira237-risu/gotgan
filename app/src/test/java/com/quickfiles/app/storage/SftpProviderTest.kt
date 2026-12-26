@@ -1,6 +1,8 @@
 package com.quickfiles.app.storage
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -20,13 +22,17 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Paths
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import com.quickfiles.app.operations.FakeJournal
 import com.quickfiles.app.operations.OperationEngine
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.concurrent.thread
 
 /** Runs the provider against a real SFTP server (Apache MINA SSHD) serving a temporary folder. */
 class SftpProviderTest {
@@ -52,12 +58,25 @@ class SftpProviderTest {
 
     @After fun stop() { servers.forEach { it.stop(true) } }
 
-    /** Holds the server's reply to the next request of [type] once armed, so the client gives up while it is still on the way. */
-    private class Stall(private val type: Int, private val millis: Long = 600) : SftpEventListener {
+    /**
+     * Counts SFTP channels the server starts and ends, and once armed holds its reply to the next request of
+     * [type], so the client gives up while that reply is still on the way.
+     */
+    private class Stall(private val type: Int = -1, private val millis: Long = 600) : SftpEventListener {
         val armed = AtomicInteger(0); val holding = CountDownLatch(1)
+        val started = AtomicInteger(0); val ended = AtomicInteger(0)
+        override fun initialized(session: ServerSession, version: Int) { started.incrementAndGet() }
+        override fun destroying(session: ServerSession) { ended.incrementAndGet() }
         override fun received(session: ServerSession, type: Int, id: Int) {
             if (type == this.type && armed.compareAndSet(1, 0)) { holding.countDown(); Thread.sleep(millis) }
         }
+    }
+
+    /** No channel may wait in the pool twice, or two callers would share it. */
+    private fun assertPoolHoldsEachChannelOnce(sftp: SftpProvider) {
+        val idle = SftpProvider::class.java.getDeclaredField("idle").apply { isAccessible = true }.get(sftp) as ArrayDeque<*>
+        val items = synchronized(idle) { idle.toList() }
+        assertEquals(items.size, Collections.newSetFromMap(IdentityHashMap<Any?, Boolean>()).apply { addAll(items) }.size)
     }
 
     /** First connection: stops before signing in, and the user accepts the key it reports. */
@@ -181,6 +200,100 @@ class SftpProviderTest {
             // Every later answer belongs to its own request: the channel that lost track was not reused.
             repeat(3) { assertEquals(2222L, sftp.stat(b).size); assertEquals(1L, sftp.stat(a).size) }
             assertEquals(mapOf("a.bin" to 1L, "b.bin" to 2222L), sftp.list(StorageLocation("nas")).associate { it.name to it.size })
+        } finally { sftp.close() }
+    }
+
+    @Test fun readsAndUploadsReuseTheirChannel() = runBlocking {
+        val root = temp.newFolder("reuse")
+        val data = ByteArray(1_000_000) { (it * 31 % 251).toByte() }
+        File(root, "big.bin").writeBytes(data); File(root, "small.txt").writeText("hi")
+        val watch = Stall()
+        val server = server(root, File(temp.root, "reuse.key"), listener = watch)
+        val keys = MemoryKeys()
+        val sftp = SftpProvider("nas", "sftp://127.0.0.1:${server.port}/", "dj", "secret", keys)
+        val big = StorageLocation("nas", "big.bin"); val small = StorageLocation("nas", "small.txt")
+        val listing = mutableMapOf("big.bin" to 1_000_000L, "small.txt" to 2L)
+        suspend fun check() {
+            assertEquals(listing, sftp.list(StorageLocation("nas")).associate { it.name to it.size })
+            assertEquals(2L, sftp.stat(small).size); assertEquals(1_000_000L, sftp.stat(big).size)
+        }
+        try {
+            firstConnect(sftp, keys)
+            val start = watch.started.get()
+            assertEquals(listing, sftp.list(StorageLocation("nas")).associate { it.name to it.size })
+            repeat(3) { sftp.openRead(big).use { assertArrayEquals(data.copyOf(10), it.stream.readNBytes(10)) } }
+            val halfReads = watch.started.get() - start
+            check()
+            // Closed with reads still outstanding: their replies are drained before the channel serves anyone else.
+            repeat(2) { sftp.openRead(big).use { assertArrayEquals(data.copyOf(300_000), it.stream.readNBytes(300_000)) }; check() }
+            sftp.openRead(big).use { assertArrayEquals(data, it.stream.readBytes()) }; check()
+            sftp.openRead(big, 999_990, sftp.stat(big).revision).use { assertArrayEquals(data.copyOfRange(999_990, 1_000_000), it.stream.readBytes()) }; check()
+            sftp.put(StorageLocation("nas", "new.txt"), 5, { ByteArrayInputStream("hello".toByteArray()) }, createOnly = true)
+            listing["new.txt"] = 5L; check()
+            assertEquals("hello", sftp.openRead(StorageLocation("nas", "new.txt")).use { it.stream.readBytes().decodeToString() }); check()
+            val total = watch.started.get() - start
+            println("MEASURE sftp channels started: list + 3 half reads = $halfReads; whole sequence (6 reads, 1 upload, 7 list+stat rounds) = $total")
+            // The session's home lookup and one channel for everything else.
+            assertEquals(2, halfReads)
+            assertEquals(2, total)
+            assertPoolHoldsEachChannelOnce(sftp)
+        } finally { sftp.close() }
+    }
+
+    @Test fun aReadInterruptedMidReplyDropsItsChannel() = runBlocking {
+        val root = temp.newFolder("interrupt")
+        File(root, "big.bin").writeBytes(ByteArray(200_000) { it.toByte() }); File(root, "small.txt").writeText("hi")
+        val stall = Stall(SftpConstants.SSH_FXP_READ)
+        val server = server(root, File(temp.root, "interrupt.key"), listener = stall)
+        val keys = MemoryKeys()
+        val sftp = SftpProvider("nas", "sftp://127.0.0.1:${server.port}/", "dj", "secret", keys)
+        val big = StorageLocation("nas", "big.bin"); val small = StorageLocation("nas", "small.txt")
+        try {
+            firstConnect(sftp, keys); sftp.list(StorageLocation("nas"))
+            val handle = sftp.openRead(big)
+            stall.armed.set(1)
+            var failure: Throwable? = null
+            val reader = thread { failure = runCatching { handle.stream.readNBytes(10) }.exceptionOrNull() }
+            assertTrue(stall.holding.await(5, TimeUnit.SECONDS)); Thread.sleep(100)
+            reader.interrupt(); reader.join(5_000)
+            assertTrue("$failure", failure is StorageException && failure!!.cause is java.io.InterruptedIOException)
+            val ended = stall.ended.get()
+            handle.close()
+            val deadline = System.currentTimeMillis() + 5_000
+            while (stall.ended.get() == ended && System.currentTimeMillis() < deadline) Thread.sleep(20)
+            assertTrue("the interrupted channel is closed, not pooled", stall.ended.get() > ended)
+            Thread.sleep(700) // the held reply has gone out by now
+            repeat(3) { assertEquals(2L, sftp.stat(small).size); assertEquals(200_000L, sftp.stat(big).size) }
+            assertEquals(mapOf("big.bin" to 200_000L, "small.txt" to 2L), sftp.list(StorageLocation("nas")).associate { it.name to it.size })
+            assertPoolHoldsEachChannelOnce(sftp)
+        } finally { sftp.close() }
+    }
+
+    @Test fun aHandleClosedFromTwoThreadsAtOnceReturnsItsChannelOnce() = runBlocking {
+        val root = temp.newFolder("race")
+        File(root, "big.bin").writeBytes(ByteArray(400_000) { it.toByte() })
+        repeat(8) { File(root, "f$it.bin").writeBytes(ByteArray(it + 1)) }
+        val server = server(root, File(temp.root, "race.key"))
+        val keys = MemoryKeys()
+        val sftp = SftpProvider("nas", "sftp://127.0.0.1:${server.port}/", "dj", "secret", keys)
+        val big = StorageLocation("nas", "big.bin")
+        try {
+            firstConnect(sftp, keys); sftp.list(StorageLocation("nas"))
+            repeat(24) { round ->
+                val handle = sftp.openRead(big)
+                handle.stream.readNBytes(1_000)
+                // Odd rounds also keep reading while the two closes run.
+                val reading = round % 2 == 1
+                val barrier = CyclicBarrier(if (reading) 3 else 2)
+                val threads = List(2) { thread { barrier.await(); handle.close() } } +
+                    (if (reading) listOf(thread { barrier.await(); runCatching { val b = ByteArray(8192); while (handle.stream.read(b) >= 0) Unit } }) else emptyList())
+                threads.forEach { it.join(10_000); assertFalse("close or read hung", it.isAlive) }
+                assertPoolHoldsEachChannelOnce(sftp)
+            }
+            (0 until 64).map { i -> async(Dispatchers.IO) { assertEquals(i % 8 + 1L, sftp.stat(StorageLocation("nas", "f${i % 8}.bin")).size) } }.awaitAll()
+            assertEquals(400_000L, sftp.stat(big).size)
+            assertEquals((0 until 8).associate { "f$it.bin" to it + 1L } + ("big.bin" to 400_000L), sftp.list(StorageLocation("nas")).associate { it.name to it.size })
+            assertPoolHoldsEachChannelOnce(sftp)
         } finally { sftp.close() }
     }
 
