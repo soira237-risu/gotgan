@@ -105,19 +105,9 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
         return upright(bitmap, exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL))
     }
 
-    /** Running total of the thumbnail folder, measured from disk only when it first matters or the folder is full. */
-    private var total = -1L
-    @Synchronized private fun added(bytes: Long) {
-        if (total < 0) total = root.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0 else total += bytes
-        if (total > maximum) prune()
-    }
-
-    private fun prune() {
-        val files = root.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return
-        var total = files.sumOf { it.length() }
-        for (file in files) { if (total <= maximum) break; val n = file.length(); if (file.delete()) total -= n }
-        this.total = total
-    }
+    /** Trims the folder to three quarters of [maximum] once it is full, oldest thumbnails and misses first. */
+    private val pruning = ThumbnailPrune(root, maximum)
+    private fun added(bytes: Long) = pruning.added(bytes)
 
     private suspend fun local(file: File, entry: FileEntry, size: Int): Bitmap? {
         val signal = CancellationSignal()
