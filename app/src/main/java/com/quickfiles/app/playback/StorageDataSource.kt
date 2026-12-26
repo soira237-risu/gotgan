@@ -12,6 +12,7 @@ import java.io.IOException
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class StorageDataSource(private val graph: AppGraph) : BaseDataSource(true) {
     private val retryBudget = ReadRetryBudget()
+    private val opener = RemoteOpener()
     private var handle: ReadHandle? = null
     private var reader: Job? = null
     private var uri: Uri? = null
@@ -36,18 +37,7 @@ class StorageDataSource(private val graph: AppGraph) : BaseDataSource(true) {
         reader = graph.scope.launch(retryBudget) {
             var stream: ReadHandle? = null
             try {
-                val provider = graph.repository.provider(location.sourceId)
-                val entry = provider.stat(location)
-                stream = try { provider.openRead(location, dataSpec.position, entry.revision) }
-                catch (e: StorageException) {
-                    if (e.kind != StorageError.UNSUPPORTED) throw e
-                    val full = provider.openRead(location, 0, entry.revision)
-                    try {
-                        var left = dataSpec.position; val buffer = ByteArray(128 * 1024)
-                        while (left > 0) { ensureActive(); val n = full.stream.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt()); if (n < 0) throw IOException("Media offset unavailable"); left -= n }
-                        ReadHandle(full.stream, entry.size?.minus(dataSpec.position)) { full.close() }
-                    } catch (failure: Exception) { full.close(); throw failure }
-                }
+                stream = opener.open(graph.repository.provider(location.sourceId), location, dataSpec.position)
                 ready.complete(stream)
                 awaitCancellation()
             } catch (e: Exception) { ready.completeExceptionally(e) }
