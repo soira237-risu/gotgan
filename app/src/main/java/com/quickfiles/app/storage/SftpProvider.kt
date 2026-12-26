@@ -15,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -66,7 +67,7 @@ class SftpProvider(
         if (!attrs.isDir) throw StorageException(StorageError.UNSUPPORTED, "폴더가 아닙니다.")
         channel.ls(quote(path)).filter { it.filename != "." && it.filename != ".." && it.filename.none { c -> c == '/' || c == '\u0000' } }.map { item ->
             val child = location.child(item.filename)
-            val resolved = if (item.attrs.isLink) runCatching { channel.stat(quote("$path/${item.filename}")) }.getOrNull() else item.attrs
+            val resolved = if (!item.attrs.isLink) item.attrs else try { channel.stat(quote("$path/${item.filename}")) } catch (e: SftpException) { if (e.inStep()) null else throw e }
             if (resolved == null) FileEntry(child, item.filename, false, accessError = "연결 대상을 찾을 수 없는 링크입니다.", isLink = true)
             else entry(child, item.filename, resolved, item.attrs.isLink)
         }
@@ -175,7 +176,12 @@ class SftpProvider(
 
     private fun path(location: StorageLocation): String = if (location.path.isEmpty()) base else base.trimEnd('/') + "/" + location.path
 
+    /**
+     * JSch matches no reply to its request, so a channel goes back to the pool only while every reply it was sent
+     * has been read. A cancelled call may stop mid-reply, so it never does.
+     */
     private suspend fun <T> sftp(block: (ChannelSftp) -> T): T {
+        val context = currentCoroutineContext()
         val channel = borrow()
         var reusable = false
         try {
@@ -183,13 +189,13 @@ class SftpProvider(
             reusable = true
             return result
         } catch (e: SftpException) {
-            reusable = true // a refused request leaves the channel usable
+            reusable = e.inStep()
             throw mapped(e)
         } catch (e: StorageException) { reusable = true; throw e }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { throw mapped(e) }
         finally {
-            if (reusable && channel.isConnected) synchronized(idle) { if (idle.size < 4) idle.addLast(channel) else channel.disconnect() }
+            if (reusable && context.isActive && channel.isConnected) synchronized(idle) { if (idle.size < 4) idle.addLast(channel) else channel.disconnect() }
             else channel.disconnect()
         }
     }
@@ -276,6 +282,13 @@ class SftpProvider(
     }
 
     companion object {
+        /**
+         * The server refused the request and its whole reply was read, so the channel is still in step. JSch wraps a
+         * broken or interrupted read (InterruptedIOException included) with a cause, and throws an empty failure on
+         * an unexpected reply, sometimes before reading its body; either may leave a reply behind for the next request.
+         */
+        private fun SftpException.inStep() = cause == null && !message.isNullOrEmpty()
+
         /** JSch expands `*` and `?` in paths; escape them so names are taken literally. */
         fun quote(path: String): String = buildString { path.forEach { if (it == '\\' || it == '*' || it == '?') append('\\'); append(it) } }
 

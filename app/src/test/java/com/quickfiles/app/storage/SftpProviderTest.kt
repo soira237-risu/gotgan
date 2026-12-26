@@ -1,9 +1,15 @@
 package com.quickfiles.app.storage
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.apache.sshd.common.file.virtualfs.VirtualFileSystemFactory
 import org.apache.sshd.server.SshServer
 import org.apache.sshd.server.keyprovider.SimpleGeneratorHostKeyProvider
+import org.apache.sshd.server.session.ServerSession
+import org.apache.sshd.sftp.common.SftpConstants
+import org.apache.sshd.sftp.server.SftpEventListener
 import org.apache.sshd.sftp.server.SftpSubsystemFactory
 import org.junit.After
 import org.junit.Assert.*
@@ -14,6 +20,9 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Paths
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import com.quickfiles.app.operations.FakeJournal
 import com.quickfiles.app.operations.OperationEngine
 import org.json.JSONArray
@@ -32,16 +41,24 @@ class SftpProviderTest {
     /** Every password a test server was sent, so tests can check that an unverified server never gets one. */
     private val passwordsSent = mutableListOf<String>()
 
-    private fun server(root: File, keyFile: File, port: Int = 0): SshServer = SshServer.setUpDefaultServer().apply {
+    private fun server(root: File, keyFile: File, port: Int = 0, listener: SftpEventListener? = null): SshServer = SshServer.setUpDefaultServer().apply {
         this.port = port; host = "127.0.0.1"
         keyPairProvider = SimpleGeneratorHostKeyProvider(keyFile.toPath()).apply { algorithm = "EC" }
         setPasswordAuthenticator { user, password, _ -> synchronized(passwordsSent) { passwordsSent += password }; user == "dj" && password == "secret" }
         fileSystemFactory = VirtualFileSystemFactory(root.toPath())
-        subsystemFactories = listOf(SftpSubsystemFactory())
+        subsystemFactories = listOf(SftpSubsystemFactory().apply { listener?.let { addSftpEventListener(it) } })
         start()
     }.also { servers += it }
 
     @After fun stop() { servers.forEach { it.stop(true) } }
+
+    /** Holds the server's reply to the next request of [type] once armed, so the client gives up while it is still on the way. */
+    private class Stall(private val type: Int, private val millis: Long = 600) : SftpEventListener {
+        val armed = AtomicInteger(0); val holding = CountDownLatch(1)
+        override fun received(session: ServerSession, type: Int, id: Int) {
+            if (type == this.type && armed.compareAndSet(1, 0)) { holding.countDown(); Thread.sleep(millis) }
+        }
+    }
 
     /** First connection: stops before signing in, and the user accepts the key it reports. */
     private fun firstConnect(sftp: SftpProvider, keys: MemoryKeys, sourceId: String = "nas"): UnverifiedHostKeyException = runBlocking {
@@ -142,6 +159,28 @@ class SftpProviderTest {
             assertEquals("must survive", File(root, "docs/keep.txt").readText())
             assertFalse(File(root, trash.directory).exists())
             assertTrue(File(root, "copies/photos/a.jpg").exists())
+        } finally { sftp.close() }
+    }
+
+    @Test fun aCancelledRequestNeverHandsItsLateReplyToTheNextOne() = runBlocking {
+        val root = temp.newFolder("stall")
+        File(root, "a.bin").writeBytes(ByteArray(1)); File(root, "b.bin").writeBytes(ByteArray(2222))
+        val stall = Stall(SftpConstants.SSH_FXP_LSTAT)
+        val server = server(root, File(temp.root, "stall.key"), listener = stall)
+        val keys = MemoryKeys()
+        val sftp = SftpProvider("nas", "sftp://127.0.0.1:${server.port}/", "dj", "secret", keys)
+        val a = StorageLocation("nas", "a.bin"); val b = StorageLocation("nas", "b.bin")
+        try {
+            firstConnect(sftp, keys)
+            assertEquals(listOf("a.bin", "b.bin"), sftp.list(StorageLocation("nas")).map { it.name }.sorted()) // leaves one idle channel
+            stall.armed.set(1)
+            val cancelled = launch(Dispatchers.IO) { runCatching { sftp.stat(a) } }
+            assertTrue(stall.holding.await(5, TimeUnit.SECONDS)); Thread.sleep(100)
+            cancelled.cancelAndJoin()
+            Thread.sleep(700) // the reply to the cancelled lstat has arrived by now
+            // Every later answer belongs to its own request: the channel that lost track was not reused.
+            repeat(3) { assertEquals(2222L, sftp.stat(b).size); assertEquals(1L, sftp.stat(a).size) }
+            assertEquals(mapOf("a.bin" to 1L, "b.bin" to 2222L), sftp.list(StorageLocation("nas")).associate { it.name to it.size })
         } finally { sftp.close() }
     }
 
