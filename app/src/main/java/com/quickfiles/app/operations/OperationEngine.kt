@@ -273,7 +273,8 @@ class OperationEngine(
                     ConflictPolicy.MERGE -> if (!conflict.isDirectory || !sourceEntry.isDirectory) return false
                 }
             }
-            item = TaskItem(id, task, source.encode(), destination.encode(), destination.parent()!!.child(".fileexplorer-$id.part").encode(), sourceEntry.revision.encode(), targetRevision = dest.find(destination)?.revision?.encode().orEmpty())
+            // The conflict look already tells what is there; a new name was just found free, so it has no version to keep.
+            item = TaskItem(id, task, source.encode(), destination.encode(), destination.parent()!!.child(".fileexplorer-$id.part").encode(), sourceEntry.revision.encode(), targetRevision = conflict?.takeIf { destination == requested }?.revision?.encode().orEmpty())
             dao.item(item)
         }
         val revision = decodeRevision(item.revision)
