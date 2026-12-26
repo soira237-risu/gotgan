@@ -2,6 +2,8 @@
 name: Test baseline
 
 on:
+  push:
+    branches: ['claude/test-baseline', 'claude/test-cleanup-measure']
   workflow_dispatch:
 
 permissions:
