@@ -21,6 +21,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
@@ -34,7 +35,7 @@ import java.util.concurrent.TimeUnit
 class SmbProvider(
     private val sourceId: String, address: String, username: String, private val password: String,
     private val timeoutSeconds: Long = 30,
-) : WritableStorageProvider, Closeable {
+) : WritableStorageProvider, BoundedReads, Closeable {
     private val address = RemoteAddress.parse(address).also { require(it.protocol == Protocol.SMB) }
     private val shareName = this.address.segments.first()
     private val base = this.address.segments.drop(1)
@@ -56,11 +57,7 @@ class SmbProvider(
         }
     }
 
-    override suspend fun stat(location: StorageLocation): FileEntry = smb { share ->
-        val info = share.getFileInformation(path(location))
-        entry(location, location.path.substringAfterLast('/').ifEmpty { base.lastOrNull() ?: shareName }, info.standardInformation.isDirectory,
-            info.standardInformation.endOfFile, info.basicInformation.lastWriteTime.toEpochMillis(), info.basicInformation.changeTime.windowsTimeStamp)
-    }
+    override suspend fun stat(location: StorageLocation): FileEntry = smb { share -> stat(share, location) }
 
     override suspend fun openRead(location: StorageLocation): ReadHandle = openRead(location, 0, null)
 
@@ -73,6 +70,27 @@ class SmbProvider(
             share.openFile(path(location), EnumSet.of(AccessMask.GENERIC_READ), null, SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, null)
         }
         return ReadHandle(FileStream(file, offset), current.size?.let { (it - offset).coerceAtLeast(0) }) { runCatching { file.closeNoWait() } }
+    }
+
+    /**
+     * smbj's stream asks for a whole read buffer (up to 1 MiB) and sends the next request as each one arrives, and closing it
+     * cancels nothing, so a 64 KiB block used to pull 2 MiB. A block up to [BOUNDED_MAX] is read with requests sized to it instead.
+     */
+    override suspend fun openBoundedRead(location: StorageLocation, offset: Long, expected: Revision?, length: Long): ReadHandle {
+        require(offset >= 0 && length > 0)
+        if (length > BOUNDED_MAX) return openRead(location, offset, expected)
+        val bytes = smb { share ->
+            val current = stat(share, location)
+            if (current.isDirectory) throw StorageException(StorageError.READ, "폴더는 읽을 수 없습니다.")
+            if (expected != null && !expected.matches(current.revision)) throw StorageException(StorageError.CONFLICT, "파일이 변경되었습니다. 다시 열어 주세요.")
+            // Asking past the end costs one more round trip for an end-of-file answer, so stop at the size this version has.
+            val want = minOf(length, ((current.size ?: 0) - offset).coerceAtLeast(0)).toInt()
+            if (want == 0) ByteArray(0) else {
+                val file = share.openFile(path(location), EnumSet.of(AccessMask.GENERIC_READ), null, SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, null)
+                try { readUpTo(want) { buffer, at, count -> file.read(buffer, offset + at, at, count) } } finally { runCatching { file.closeNoWait() } }
+            }
+        }
+        return ReadHandle(ByteArrayInputStream(bytes), bytes.size.toLong())
     }
 
     override suspend fun createDirectory(location: StorageLocation) = smb<Unit> { share ->
@@ -150,6 +168,12 @@ class SmbProvider(
         if (expected != null && !expected.matches(it.revision)) throw StorageException(StorageError.CONFLICT, "작업 시작 후 파일이 변경되었습니다.")
     }
 
+    private fun stat(share: DiskShare, location: StorageLocation): FileEntry {
+        val info = share.getFileInformation(path(location))
+        return entry(location, location.path.substringAfterLast('/').ifEmpty { base.lastOrNull() ?: shareName }, info.standardInformation.isDirectory,
+            info.standardInformation.endOfFile, info.basicInformation.lastWriteTime.toEpochMillis(), info.basicInformation.changeTime.windowsTimeStamp)
+    }
+
     private fun entry(location: StorageLocation, name: String, directory: Boolean, size: Long, modified: Long, changed: Long) =
         FileEntry(location, name, directory, if (directory) null else size, modified, etag = "\"smb-$changed-$size\"")
 
@@ -214,6 +238,19 @@ class SmbProvider(
         /** Listing a file fails with STATUS_NOT_A_DIRECTORY; only here is that "not a folder", so [mapped] stays unchanged for reads. */
         internal fun listFailure(e: SMBApiException): Exception =
             if (e.status == NtStatus.STATUS_NOT_A_DIRECTORY) StorageException(StorageError.UNSUPPORTED, "폴더가 아닙니다.", e) else mapped(e)
+        /** Larger bounded reads stream as before instead of being held in memory. */
+        private const val BOUNDED_MAX = 4L * 1024 * 1024
+
+        /**
+         * Reads up to [length] bytes through [read] (buffer, bytes read so far, count), each call taking what is still missing,
+         * until -1 or 0: some servers end a file with an empty read instead of an end-of-file status.
+         */
+        internal fun readUpTo(length: Int, read: (ByteArray, Int, Int) -> Int): ByteArray {
+            val buffer = ByteArray(length)
+            var got = 0
+            while (got < length) { val n = read(buffer, got, length - got); if (n <= 0) break; got += n }
+            return if (got == length) buffer else buffer.copyOf(got)
+        }
 
         fun mapped(e: Exception): Exception = when (e) {
             is StorageException, is CancellationException -> e
