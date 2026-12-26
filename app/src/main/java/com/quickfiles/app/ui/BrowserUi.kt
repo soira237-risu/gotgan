@@ -730,6 +730,12 @@ private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewMod
 private fun MediaThumbnail(entry: FileEntry, model: ExplorerViewModel, modifier: Modifier) {
     var asset by remember(entry.id, entry.etag, entry.modified) { mutableStateOf<java.io.File?>(null) }
     LaunchedEffect(entry.id, entry.etag, entry.modified) {
+        // A kept frame or a remembered miss costs no network, so it neither waits for a download slot nor for Wi-Fi.
+        when (val saved = model.graph.mediaThumbnails.cached(entry)) {
+            is MediaThumbnails.Saved.Hit -> { asset = saved.file; return@LaunchedEffect }
+            MediaThumbnails.Saved.Miss -> return@LaunchedEffect
+            null -> Unit
+        }
         val provider = runCatching { model.provider(entry.location.sourceId) }.getOrNull() ?: return@LaunchedEffect
         val local = provider is com.quickfiles.app.storage.LocalStorageProvider
         if (!local && !model.graph.unmetered()) return@LaunchedEffect
@@ -755,6 +761,12 @@ internal fun Thumbnail(entry: FileEntry, model: ExplorerViewModel, modifier: Mod
                 awaitCancellation()
             } catch (e: CancellationException) { throw e } catch (_: Exception) { asset = null } finally { lease?.close() }
             return@LaunchedEffect
+        }
+        // A kept tile or a remembered miss costs no network, so it never waits behind a download for a slot.
+        when (val saved = model.graph.mediaThumbnails.cached(entry)) {
+            is MediaThumbnails.Saved.Hit -> { asset = saved.file; return@LaunchedEffect }
+            MediaThumbnails.Saved.Miss -> return@LaunchedEffect
+            null -> Unit
         }
         // Photos get a small kept JPEG: the camera's embedded preview when it is sharp enough, otherwise one made from
         // the original, which a remote tile downloads only once and, on a metered network, only for small files.

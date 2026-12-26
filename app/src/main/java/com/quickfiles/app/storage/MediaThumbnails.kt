@@ -66,15 +66,31 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
             }
         }
 
+    /** What the thumbnail folder already holds for a file: a saved thumbnail, or a remembered miss. */
+    sealed interface Saved { class Hit(val file: File) : Saved; data object Miss : Saved }
+
+    /**
+     * The answer [thumbnail] or [image] would give from disk alone, or null when nothing is saved yet. It reads no
+     * network and takes no download slot, so a tile whose thumbnail is kept shows it at once, on any network.
+     */
+    suspend fun cached(entry: FileEntry, size: Int = 320): Saved? = withContext(Dispatchers.IO) { saved(entry, size) }
+
+    private fun saved(entry: FileEntry, size: Int): Saved? {
+        // Thumbnails outlive the session on disk; a locked file's frame must not.
+        if (entry.location.sourceId == VAULT_SOURCE) return null
+        val key = key(entry, size)
+        val target = File(root, "$key.jpg")
+        if (target.isFile) { target.setLastModified(System.currentTimeMillis()); return Saved.Hit(target) }
+        return if (File(root, "$key.none").exists()) Saved.Miss else null
+    }
+
     /** Returns the cached thumbnail, or makes one with [create]; a null bitmap from [create] is remembered as a miss. */
     private suspend fun make(entry: FileEntry, size: Int, create: suspend () -> Bitmap?): File? = withContext(Dispatchers.IO) {
-        // Thumbnails outlive the session on disk; a locked file's frame must not.
         if (entry.location.sourceId == VAULT_SOURCE) return@withContext null
+        when (val saved = saved(entry, size)) { is Saved.Hit -> return@withContext saved.file; Saved.Miss -> return@withContext null; null -> Unit }
         root.mkdirs()
-        val key = hash("${entry.id}:${entry.size}:${entry.modified}:${entry.etag}:$size")
+        val key = key(entry, size)
         val target = File(root, "$key.jpg"); val miss = File(root, "$key.none")
-        if (target.isFile) { target.setLastModified(System.currentTimeMillis()); return@withContext target }
-        if (miss.exists()) return@withContext null
         val bitmap = try { create() } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             // A skipped download or a network failure may succeed later; only an unreadable file is a miss.
@@ -197,6 +213,8 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
             }
             return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also { if (it !== bitmap) bitmap.recycle() }
         }
+        /** The file name, without extension, under which [entry]'s thumbnail of [size] is kept; a new version gets a new name. */
+        internal fun key(entry: FileEntry, size: Int) = hash("${entry.id}:${entry.size}:${entry.modified}:${entry.etag}:$size")
         private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 
         fun decodeScaled(bytes: ByteArray, size: Int): Bitmap? {
