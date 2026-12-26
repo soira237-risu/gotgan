@@ -83,4 +83,30 @@ class SmbProviderTest {
         assertEquals(StorageError.AUTH, (runCatching { wrong.list(StorageLocation("nas")) }.exceptionOrNull() as StorageException).kind)
         wrong.close()
     }
+
+    @Test fun boundedReadsReturnJustTheAskedBytesOfTheExpectedVersion() = runBlocking {
+        assumeTrue("GOTGAN_SMB_URL not set", url != null)
+        val smb = SmbProvider("nas", url!!, System.getenv("GOTGAN_SMB_USER").orEmpty(), System.getenv("GOTGAN_SMB_PASSWORD").orEmpty())
+        val folder = StorageLocation("nas", "gotgan-test-" + UUID.randomUUID())
+        try {
+            smb.createDirectory(folder)
+            val bytes = ByteArray(3 * 1024 * 1024 + 17) { (it * 13 + it / 5).toByte() }
+            val file = folder.child("blocks.bin")
+            smb.put(file, bytes.size.toLong(), { ByteArrayInputStream(bytes) })
+            val revision = smb.stat(file).revision
+            fun read(offset: Long, length: Long) = runBlocking { smb.openRead(file, offset, revision, length).use { h -> h.stream.readBytes().also { assertEquals(it.size.toLong(), h.length) } } }
+            assertArrayEquals(bytes.copyOfRange(0, 64 * 1024), read(0, 64 * 1024L))
+            assertArrayEquals(bytes.copyOfRange(1024 * 1024, 2 * 1024 * 1024 + 1), read(1024 * 1024L, 1024 * 1024 + 1L))
+            // The last block stops at the end of the file, and a read from the end is empty.
+            assertArrayEquals(bytes.copyOfRange(3 * 1024 * 1024, bytes.size), read(3 * 1024 * 1024L, 1024 * 1024L))
+            assertEquals(0, read(bytes.size.toLong(), 10L).size)
+            // Larger reads stream as before; the stream may hold more than asked.
+            assertArrayEquals(bytes.copyOfRange(5, bytes.size), read(5L, 8L * 1024 * 1024))
+            assertEquals(StorageError.READ, (runCatching { smb.openRead(folder, 0, null, 10) }.exceptionOrNull() as StorageException).kind)
+            smb.put(file, 3, { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }, expected = revision, createOnly = false)
+            assertEquals(StorageError.CONFLICT, (runCatching { smb.openRead(file, 0, revision, 10) }.exceptionOrNull() as StorageException).kind)
+            smb.delete(file, smb.stat(file).revision)
+            smb.delete(folder, smb.stat(folder).revision)
+        } finally { smb.close() }
+    }
 }

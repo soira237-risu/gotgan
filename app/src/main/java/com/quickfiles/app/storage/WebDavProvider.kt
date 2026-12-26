@@ -39,7 +39,7 @@ class WebDavProvider(
     username: String,
     password: String,
     client: OkHttpClient = defaultClient,
-) : WritableStorageProvider {
+) : WritableStorageProvider, BoundedReads {
     override val capabilities = StorageCapabilities(writable = true, serverCopy = true, rangedRead = true)
     // A WebDAV DELETE on a collection removes its members too.
     override val deletesRecursively = true
@@ -93,18 +93,27 @@ class WebDavProvider(
         } finally { cancellation.dispose() }
     } }
 
-    override suspend fun openRead(location: StorageLocation): ReadHandle = read(location, 0, null)
-    override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle = read(location, offset, expected)
-    private suspend fun read(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle {
-        require(offset >= 0)
+    override suspend fun openRead(location: StorageLocation): ReadHandle = read(location, 0, null, null)
+    override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle = read(location, offset, expected, null)
+    // A body that ends where the caller stops lets OkHttp keep the connection, instead of draining it and opening a new one.
+    override suspend fun openBoundedRead(location: StorageLocation, offset: Long, expected: Revision?, length: Long): ReadHandle = read(location, offset, expected, length)
+    private suspend fun read(location: StorageLocation, offset: Long, expected: Revision?, length: Long?): ReadHandle {
+        require(offset >= 0 && (length == null || length > 0))
         if (offset > 0 && expected?.strongEtag == null) throw StorageException(StorageError.UNSUPPORTED, "이 서버의 파일은 검증된 이어 읽기를 지원하지 않습니다.")
         val context = currentCoroutineContext()
         val request = Request.Builder().url(url(location)).header("Authorization", authorization).header("Accept-Encoding", "identity")
         expected?.strongEtag?.let { request.header("If-Match", it) }
-        if (offset > 0) request.header("Range", "bytes=$offset-").header("If-Range", expected!!.strongEtag!!)
+        // The last byte asked for, or null for the rest of the file. An empty file has no byte 0 to ask for.
+        val end = length?.takeIf { expected?.size != 0L && it <= Long.MAX_VALUE - offset }?.let { offset + it - 1 }
+        val ranged = offset > 0 || end != null
+        if (ranged) { request.header("Range", "bytes=$offset-${end ?: ""}"); expected?.strongEtag?.let { request.header("If-Range", it) } }
         val (response, cancellation) = execute(request.get().build())
         try {
-            if (offset > 0) {
+            // An empty file of unknown size has no byte 0, so a bounded read from 0 is out of range: an empty read, not a conflict.
+            if (end != null && offset == 0L && response.code == 416 && expected?.size == null && response.header("Content-Range") == "bytes */0")
+                return ReadHandle(java.io.ByteArrayInputStream(ByteArray(0)), 0).also { response.close(); cancellation.dispose() }
+            // A server that ignores the range sends the whole file, which is still right from byte 0.
+            if (ranged && !(offset == 0L && response.code == 200)) {
                 if (response.code == 200) throw StorageException(StorageError.UNSUPPORTED, "서버가 범위 읽기를 지원하지 않습니다. 다운로드 후 열어 주세요.")
                 checkStatus(response, 206)
                 val range = Regex("bytes (\\d+)-(\\d+)/(\\d+)").matchEntire(response.header("Content-Range").orEmpty())
@@ -112,7 +121,8 @@ class WebDavProvider(
                 val first = range.groupValues[1].toLongOrNull()
                 val last = range.groupValues[2].toLongOrNull()
                 val total = range.groupValues[3].toLongOrNull()
-                if (first != offset || last == null || total == null || last < offset || last != total - 1 || (expected?.size != null && total != expected.size))
+                // Open-ended reads must run to the last byte; bounded ones at least to the asked end or the file's end. More is left unread.
+                if (first != offset || last == null || total == null || last < offset || last >= total || last < minOf(end ?: total, total - 1) || (expected?.size != null && total != expected.size))
                     throw StorageException(StorageError.CONFLICT, "원격 파일 크기 또는 범위가 변경되었습니다.")
             } else checkStatus(response, 200)
             if (expected?.strongEtag != null && response.header("ETag")?.let { it != expected.strongEtag } == true) throw StorageException(StorageError.CONFLICT, "서버가 다른 파일 버전을 반환했습니다.")

@@ -141,7 +141,8 @@ class ContentCacheTest {
         assertEquals(3, folder.walkTopDown().count { it.isFile })
     }
     @Test fun openingAFileWithoutAStrongEtagStatsOnceBeforeAndOnceAfterTheDownload() = runBlocking {
-        // SMB, SFTP and weak-ETag WebDAV: the channel downloads the whole file, so every stat is a network round trip.
+        // Without a strong ETag (weak-ETag WebDAV, for one) the channel downloads the whole file, so every stat is a network round trip.
+        // SMB and SFTP have strong ETags and read in blocks.
         val bytes = BytesProvider(ByteArray(5000) { 9 })
         var stats = 0
         val provider = object : StorageProvider by bytes {
