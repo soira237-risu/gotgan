@@ -57,6 +57,7 @@ class OperationsDeviceTest {
         engine.drain(); assertEquals("COMPLETE", db.dao().task(restore)!!.state)
         assertEquals("실기 ZIP 검증\r\n한글", File(fixture, "source.txt").readText())
     }
+    // Good test: caught the PDF page cache throwing on close after #18 (PR #22, fixed in 0c68c07).
     @Test fun pdfRendersThroughIsolatedProcess() = runBlocking {
         val output = File(fixture, "test.pdf")
         val pdf = android.graphics.pdf.PdfDocument()

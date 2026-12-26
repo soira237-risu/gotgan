@@ -120,6 +120,7 @@ class CompactNavigationDeviceTest {
         assertNull(model.state.value.preview)
     }
 
+    // Good test: caught edge auto-scroll from #15 keeping the UI from ever going idle (PR #22, fixed in 0c68c07).
     @Test fun dragAddsAndRemovesWithTwoFingersWithoutOpeningFiles() {
         val collection = compose.onNodeWithTag("folder-grid")
         val a = point(1); val b = point(2); val c = point(4)
@@ -140,6 +141,7 @@ class CompactNavigationDeviceTest {
         assertTrue(model.state.value.entries[4].id in model.state.value.selected)
     }
 
+    // Good test: caught edge auto-scroll from #15 keeping the UI from ever going idle (PR #22, fixed in 0c68c07).
     @Test fun listPaintScrollAndHomePreserveOtherPane() {
         runBlocking { graph.settings.update { it.copy(grid = false) } }
         val collection = compose.onNodeWithTag("folder-list")
@@ -207,6 +209,7 @@ class CompactNavigationDeviceTest {
             "IMAGE_TRANSITIONS cycles=$CYCLES refetch=0 frames=${sorted.size} frameTotalP95Ms=$p95 nativeHeapBefore=$memoryBefore nativeHeapAfter=${android.os.Debug.getNativeHeapAllocatedSize()}\n") })
     }
 
+    // Good test: caught edge auto-scroll from #15 keeping the UI from ever going idle (PR #22, fixed in 0c68c07).
     @Test fun edgePaintScrollsAndIdlePinchStillChangesDensity() {
         val collection = compose.onNodeWithTag("folder-grid")
         val first = point(1)
