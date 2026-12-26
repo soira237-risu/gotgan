@@ -54,7 +54,8 @@ class CrashLogTest {
         assertEquals(names.takeLast(CrashLog.KEEP).reversed(), kept)
     }
 
-    @Test fun capsVeryLongReports() {
+    // A long message must not make redaction quadratic: this took 66-85 s per CI run before the fix.
+    @Test(timeout = 10_000) fun capsVeryLongReports() {
         val text = log.read(log.record("t", Error("x".repeat(CrashLog.MAX_CHARS * 2))))
         assertTrue(text.length < CrashLog.MAX_CHARS + 100)
         assertTrue(text.trimEnd().endsWith("생략)"))

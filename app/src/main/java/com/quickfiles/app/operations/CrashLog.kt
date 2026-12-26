@@ -79,7 +79,9 @@ class CrashLog(private val dir: File, private val header: () -> List<String> = {
         const val KEEP = 20
         const val MAX_CHARS = 64 * 1024
         private val NAME = Regex("""crash-\d{8}-\d{6}-\d{3}(-\d+)?\.txt""")
-        private val USER_INFO = Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@""")
+        // The scheme is bounded: an unbounded one made redact() quadratic, and a 128 K-character message
+        // kept the crash handler busy for over a minute before the process could die.
+        private val USER_INFO = Regex("""([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)[^/\s@]+@""")
         private val SECRET_QUERY = Regex("""(?i)([?&](?:password|passwd|pwd|token|access_token|key|secret|auth)=)[^&\s]*""")
 
         /** Exception messages can quote URLs; credentials in them never reach the file. */
