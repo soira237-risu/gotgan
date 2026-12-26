@@ -11,6 +11,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshState
+import androidx.compose.material3.pulltorefresh.pullToRefresh
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -92,6 +96,10 @@ fun ExplorerScreen(model: ExplorerViewModel, hasPermission: Boolean, settingsUna
     // Large title collapses while content scrolls down and expands again at the top.
     val headerBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(headerState)
     LaunchedEffect(state.location) { headerState.heightOffset = 0f; headerState.contentOffset = 0f }
+    // Pulling the open folder's listing down past its top reads the folder again, keeping what is shown until then.
+    val pull = rememberPullToRefreshState()
+    val canPull = live.location != null && live.location == shownLocation && !live.loading && live.searchResults == null &&
+        !live.searchOpen && live.selected.isEmpty() && live.preview == null
     var command by rememberSaveable { mutableStateOf<String?>(null) }
     val backProgress = remember { Animatable(0f) }
     var backDirection by remember { mutableFloatStateOf(1f) }
@@ -169,12 +177,14 @@ fun ExplorerScreen(model: ExplorerViewModel, hasPermission: Boolean, settingsUna
             scaleX = (if (enterMotion == FolderMotion.REPLACE) .96f + .04f * enter else 1f) * (1f - .03f * backProgress.value)
             scaleY = scaleX
         }
+            // Outside the header's connection, so a pull at the top first expands a collapsed header and only then refreshes.
+            .pullToRefresh(isRefreshing = live.refreshing, state = pull, enabled = canPull, onRefresh = model::pullRefresh)
             // While searching the header stays expanded so the field and type chips remain in reach.
             .then(if (state.searchOpen) Modifier else Modifier.nestedScroll(headerBehavior.nestedScrollConnection))
             .then(if (state.preview != null) Modifier.clearAndSetSemantics {} else Modifier)) {
             ExplorerHeader(state, model, headerState, onPanel, ::goBack)
             if (state.location == null) StorageHome(state, model, settingsUnavailable, onSettings, bottomInset)
-            else FolderContent(state, model, onSettings, bottomInset) { command = it }
+            else FolderContent(state, model, onSettings, bottomInset, pull) { command = it }
         }
         if (renderPreview) state.preview?.let { PreviewScreen(it, model) }
     }
@@ -538,8 +548,9 @@ private fun FolderStateView(state: ExplorerState, model: ExplorerViewModel, loca
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FolderContent(state: ExplorerState, model: ExplorerViewModel, onSettings: () -> Unit, bottomInset: Dp, onCommand: (String) -> Unit) {
+private fun FolderContent(state: ExplorerState, model: ExplorerViewModel, onSettings: () -> Unit, bottomInset: Dp, pull: PullToRefreshState, onCommand: (String) -> Unit) {
     val location = state.location ?: return
     val settings by model.settings.collectAsStateWithLifecycle()
     val entries = remember(state.entries, state.query, state.searchResults, state.kind, state.date, state.size, settings.showHidden) { model.visibleEntries() }
@@ -558,6 +569,7 @@ private fun FolderContent(state: ExplorerState, model: ExplorerViewModel, onSett
                     }
                 }
             }
+            PullToRefreshDefaults.Indicator(pull, state.refreshing, Modifier.align(Alignment.TopCenter).testTag("pull-refresh-indicator"))
         }
     }
 }
