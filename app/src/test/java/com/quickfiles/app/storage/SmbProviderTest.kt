@@ -8,6 +8,8 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.util.UUID
 
 /**
@@ -26,6 +28,42 @@ class SmbProviderTest {
         assertEquals(StorageError.ACCESS, failure(NtStatus.STATUS_ACCESS_DENIED).kind)
         // Reads keep the shared mapping: callers read UNSUPPORTED from openRead as "no range support".
         assertEquals(StorageError.INVALID_RESPONSE, (SmbProvider.mapped(SMBApiException(NtStatus.STATUS_NOT_A_DIRECTORY.value, SMB2MessageCommandCode.SMB2_CREATE, null)) as StorageException).kind)
+    }
+
+    /** Like okhttp's body stream behind a DigestInputStream: never more than [cap] bytes per read. */
+    private class Trickle(data: ByteArray, private val cap: Int = 8192) : ByteArrayInputStream(data) {
+        var reads = 0
+        override fun read(b: ByteArray, off: Int, len: Int): Int { reads++; return super.read(b, off, minOf(len, cap)) }
+    }
+
+    @Test fun uploadsFillAWholeChunkBeforeEachWrite() {
+        val data = ByteArray(5 * 1024 * 1024 + 321) { (it * 31 + it / 7).toByte() }
+        // Writes as put issues them: each call lands at the running offset.
+        fun upload(write: (InputStream, ByteArray) -> Int, buffer: ByteArray): Pair<Int, ByteArray> {
+            val out = ByteArrayOutputStream(); var writes = 0; val source = Trickle(data)
+            while (true) { val n = write(source, buffer); if (n < 0) break; out.write(buffer, 0, n); writes++ }
+            return writes to out.toByteArray()
+        }
+        // The previous loop wrote whatever one read returned into a 256 KiB buffer.
+        val (before, beforeBytes) = upload({ source, buffer -> source.read(buffer) }, ByteArray(256 * 1024))
+        val (after, afterBytes) = upload({ source, buffer -> SmbProvider.fillFrom(source, buffer) }, ByteArray(SmbProvider.UPLOAD_CHUNK))
+        assertEquals(641, before); assertEquals(6, after)
+        assertArrayEquals(data, beforeBytes); assertArrayEquals(data, afterBytes)
+
+        // A short final chunk is returned, then the end; an empty source ends at once.
+        val buffer = ByteArray(SmbProvider.UPLOAD_CHUNK)
+        val tail = Trickle(ByteArray(SmbProvider.UPLOAD_CHUNK + 5) { it.toByte() })
+        assertEquals(SmbProvider.UPLOAD_CHUNK, SmbProvider.fillFrom(tail, buffer))
+        assertEquals(5, SmbProvider.fillFrom(tail, buffer)); assertEquals(-1, SmbProvider.fillFrom(tail, buffer))
+        assertEquals(-1, SmbProvider.fillFrom(ByteArrayInputStream(ByteArray(0)), buffer))
+
+        // The cancellation check runs before every read, so a slow source can be cancelled mid-chunk.
+        val slow = Trickle(data); var checks = 0
+        SmbProvider.fillFrom(slow, buffer) { checks++ }
+        assertEquals(128, slow.reads); assertEquals(slow.reads, checks)
+        val cancelled = Trickle(data)
+        val stop = runCatching { SmbProvider.fillFrom(cancelled, buffer) { if (cancelled.reads == 3) throw java.util.concurrent.CancellationException("stop") } }.exceptionOrNull()
+        assertTrue(stop is java.util.concurrent.CancellationException); assertEquals(3, cancelled.reads)
     }
 
     @Test fun browsesReadsAndWritesAgainstARealShare() = runBlocking {
@@ -58,6 +96,12 @@ class SmbProviderTest {
             val big = folder.child("big.bin")
             smb.put(big, large.size.toLong(), { ByteArrayInputStream(large) })
             assertArrayEquals(large, smb.openRead(big).use { it.stream.readBytes() })
+            // A network source handing out 8 KiB per read is gathered into whole chunks at the right offsets.
+            val trickled = folder.child("trickled.bin"); var sent = 0L
+            smb.put(trickled, large.size.toLong(), { Trickle(large) }, progress = { sent = it })
+            assertEquals(large.size.toLong(), sent)
+            assertArrayEquals(large, smb.openRead(trickled).use { it.stream.readBytes() })
+            smb.delete(trickled, smb.stat(trickled).revision)
             val from = 1_234_567
             val tail = smb.openRead(big, from.toLong(), smb.stat(big).revision).use { handle ->
                 val out = java.io.ByteArrayOutputStream(); val buffer = ByteArray(77_777)
