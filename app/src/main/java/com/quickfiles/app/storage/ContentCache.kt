@@ -84,54 +84,63 @@ class ContentCache(private val root: File, private val kept: (StorageLocation) -
         file.setLastModified(System.currentTimeMillis())
         Lease(file) { unpin(file) }
     }
-    suspend fun full(provider: StorageProvider, supplied: FileEntry, maximum: Long = Long.MAX_VALUE, progress: (Long, Long?) -> Unit = { _, _ -> }): Lease = retryRead { withContext(Dispatchers.IO) {
-        if (provider is FileBackedProvider) return@withContext Lease(provider.fileForRead(supplied.location)) {}
-        keptCopy(provider, supplied.location)?.let { return@withContext Lease(it) {} }
-        val entry = provider.stat(supplied.location)
-        val versionKey = key(entry) + if (entry.etag == null && entry.modified == null) "-${java.util.UUID.randomUUID()}" else ""
-        val file = File(directory(entry.location.sourceId), versionKey + ".full")
-        keyLocks.getOrPut(file.absolutePath) { Mutex() }.withLock {
-            // The setting is read once per download, not once per written block.
-            val cacheLimit = capacity()
-            mutex.withLock {
-                if (!file.exists()) makeRoom(entry.size ?: minOf(maximum, cacheLimit), cacheLimit, checkDisk = true)
-                pin(file)
-            }
-            try {
-                if (!file.exists()) {
-                    val part = File(file.path + ".part")
-                    mutex.withLock { pin(part) }
-                    try {
-                        val limit = minOf(maximum, cacheLimit)
-                        if ((entry.size ?: 0) > limit) throw StorageException(StorageError.TOO_LARGE, "파일이 미리보기 한도(${limit / (1024 * 1024)}MiB)를 넘습니다. 저장 위치를 선택해 복사해 주세요.")
-                        provider.openRead(entry.location, 0, entry.revision).use { handle ->
-                            part.outputStream().use { output ->
-                                val buffer = ByteArray(128 * 1024); var count = 0L
-                                while (true) {
-                                    coroutineContext.ensureActive()
-                                    val read = handle.stream.read(buffer); if (read < 0) break
-                                    if (count + read > limit) throw StorageException(StorageError.TOO_LARGE, "미리보기 한도를 초과했습니다.")
-                                    mutex.withLock { reserve(read.toLong(), cacheLimit); output.write(buffer, 0, read) }
-                                    count += read; progress(count, entry.size)
-                                }
-                                if (entry.size != null && count != entry.size) throw StorageException(StorageError.NETWORK, "파일을 끝까지 읽지 못했습니다.")
-                            }
-                        }
-                        if (!entry.revision.matches(provider.stat(entry.location).revision)) throw StorageException(StorageError.CONFLICT, "파일이 변경되었습니다. 다시 열어 주세요.")
-                        check(part.renameTo(file)) { "캐시를 확정하지 못했습니다." }
-                    } finally { if (part.exists()) discard(part); unpin(part) }
+    suspend fun full(provider: StorageProvider, supplied: FileEntry, maximum: Long = Long.MAX_VALUE, progress: (Long, Long?) -> Unit = { _, _ -> }): Lease = full(provider, supplied, null, maximum, progress)
+    /**
+     * [fresh] is a stat the caller made just now, after its own kept-copy check, so the first try uses it instead of
+     * asking the server again; a retry after a network failure looks again, as [full] always does.
+     */
+    private suspend fun full(provider: StorageProvider, supplied: FileEntry, fresh: FileEntry?, maximum: Long = Long.MAX_VALUE, progress: (Long, Long?) -> Unit = { _, _ -> }): Lease {
+        var given = fresh
+        return retryRead { withContext(Dispatchers.IO) {
+            val known = given.also { given = null }
+            if (known == null && provider is FileBackedProvider) return@withContext Lease(provider.fileForRead(supplied.location)) {}
+            if (known == null) keptCopy(provider, supplied.location)?.let { return@withContext Lease(it) {} }
+            val entry = known ?: provider.stat(supplied.location)
+            val versionKey = key(entry) + if (entry.etag == null && entry.modified == null) "-${java.util.UUID.randomUUID()}" else ""
+            val file = File(directory(entry.location.sourceId), versionKey + ".full")
+            keyLocks.getOrPut(file.absolutePath) { Mutex() }.withLock {
+                // The setting is read once per download, not once per written block.
+                val cacheLimit = capacity()
+                mutex.withLock {
+                    if (!file.exists()) makeRoom(entry.size ?: minOf(maximum, cacheLimit), cacheLimit, checkDisk = true)
+                    pin(file)
                 }
-                file.setLastModified(System.currentTimeMillis())
-                Lease(file) { unpin(file) }
-            } catch (e: Exception) { unpin(file); throw e }
-        }
-    } }
+                try {
+                    if (!file.exists()) {
+                        val part = File(file.path + ".part")
+                        mutex.withLock { pin(part) }
+                        try {
+                            val limit = minOf(maximum, cacheLimit)
+                            if ((entry.size ?: 0) > limit) throw StorageException(StorageError.TOO_LARGE, "파일이 미리보기 한도(${limit / (1024 * 1024)}MiB)를 넘습니다. 저장 위치를 선택해 복사해 주세요.")
+                            provider.openRead(entry.location, 0, entry.revision).use { handle ->
+                                part.outputStream().use { output ->
+                                    val buffer = ByteArray(128 * 1024); var count = 0L
+                                    while (true) {
+                                        coroutineContext.ensureActive()
+                                        val read = handle.stream.read(buffer); if (read < 0) break
+                                        if (count + read > limit) throw StorageException(StorageError.TOO_LARGE, "미리보기 한도를 초과했습니다.")
+                                        mutex.withLock { reserve(read.toLong(), cacheLimit); output.write(buffer, 0, read) }
+                                        count += read; progress(count, entry.size)
+                                    }
+                                    if (entry.size != null && count != entry.size) throw StorageException(StorageError.NETWORK, "파일을 끝까지 읽지 못했습니다.")
+                                }
+                            }
+                            if (!entry.revision.matches(provider.stat(entry.location).revision)) throw StorageException(StorageError.CONFLICT, "파일이 변경되었습니다. 다시 열어 주세요.")
+                            check(part.renameTo(file)) { "캐시를 확정하지 못했습니다." }
+                        } finally { if (part.exists()) discard(part); unpin(part) }
+                    }
+                    file.setLastModified(System.currentTimeMillis())
+                    Lease(file) { unpin(file) }
+                } catch (e: Exception) { unpin(file); throw e }
+            }
+        } }
+    }
     suspend fun channel(provider: StorageProvider, supplied: FileEntry): SeekableByteChannel = withContext(Dispatchers.IO) {
         if (provider is FileBackedProvider) return@withContext java.io.FileInputStream(provider.fileForRead(supplied.location)).channel
         keptCopy(provider, supplied.location)?.let { return@withContext java.io.FileInputStream(it).channel }
         val entry = provider.stat(supplied.location)
         if (isLocalSource(entry.location.sourceId) || entry.revision.strongEtag == null || entry.size == null) {
-            val lease = full(provider, entry)
+            val lease = full(provider, entry, fresh = entry)
             return@withContext LeasedChannel(RandomAccessFile(lease.file, "r").channel, lease)
         }
         // Worked out once per channel: archive and PDF readers call read() thousands of times.

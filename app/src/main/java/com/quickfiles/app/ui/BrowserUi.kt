@@ -750,7 +750,12 @@ internal fun Thumbnail(entry: FileEntry, model: ExplorerViewModel, modifier: Mod
             var lease: ContentCache.Lease? = null
             try {
                 if (local) lease = model.graph.cache.full(model.provider(entry.location.sourceId), entry, IMAGE_LIMIT)
-                else model.graph.thumbnailRequests.withPermit { lease = model.graph.cache.full(model.provider(entry.location.sourceId), entry, IMAGE_LIMIT) }
+                else {
+                    // A copy already in the cache for the listed version draws without asking the server or waiting for a slot,
+                    // the way photo tiles reuse their kept thumbnail for that version.
+                    lease = model.graph.cache.cached(entry)
+                    if (lease == null) model.graph.thumbnailRequests.withPermit { lease = model.graph.cache.full(model.provider(entry.location.sourceId), entry, IMAGE_LIMIT) }
+                }
                 asset = lease?.file
                 awaitCancellation()
             } catch (e: CancellationException) { throw e } catch (_: Exception) { asset = null } finally { lease?.close() }
