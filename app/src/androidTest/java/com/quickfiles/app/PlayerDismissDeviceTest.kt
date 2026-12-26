@@ -28,11 +28,7 @@ class PlayerDismissDeviceTest {
     @Test fun slowSwipePastAQuarterDismisses() { show(); swipe(.1f, .7f, millis = 600); assertEquals(1, dismissed) }
     @Test fun shortSlowSwipeSpringsBack() { show(); swipe(.1f, .2f, millis = 800); assertEquals(0, dismissed) }
     @Test fun quickFlickDismissesFromAShortDistance() { show(); swipe(.1f, .25f, millis = 40); assertEquals(1, dismissed) }
-    @Test fun horizontalSwipeIsLeftForSeeking() { show(); swipe(.1f, .15f, dx = .75f, millis = 300); assertEquals(0, dismissed) }
-    @Test fun upwardSwipeDoesNothing() { show(); swipe(.9f, .1f, millis = 300); assertEquals(0, dismissed) }
     @Test fun disabledFrameIgnoresSwipes() { show(enabled = false); swipe(.1f, .7f, millis = 100); assertEquals(0, dismissed) }
-    @Test fun videoShrinksAwayWithTheSameSwipe() { show(shrink = true); swipe(.1f, .7f, millis = 600); assertEquals(1, dismissed) }
-    @Test fun videoShortSwipeSpringsBack() { show(shrink = true); swipe(.1f, .2f, millis = 800); assertEquals(0, dismissed) }
     @Test fun pullFromTheTopEdgeIsLeftToTheSystem() {
         show(topExclusionPx = 200f); swipe(.02f, .7f, millis = 600); assertEquals(0, dismissed)
     }

@@ -16,8 +16,6 @@ import org.junit.Test
 
 /** Color contrast is a usability constraint, independent of the chosen palette. */
 class KeepsakeThemeTest {
-    @Test fun lightThemeKeepsTextAndSelectionReadable() = verify(dark = false)
-    @Test fun darkThemeKeepsTextAndSelectionReadable() = verify(dark = true)
     @Test fun everyColorChoiceKeepsLightTextAndSelectionReadable() {
         ColorTheme.entries.forEach { verify(dark = false, theme = it) }
     }

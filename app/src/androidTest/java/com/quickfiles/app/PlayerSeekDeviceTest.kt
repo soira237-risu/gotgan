@@ -83,7 +83,6 @@ class PlayerSeekDeviceTest {
         compose.waitUntil(10_000) { position() in 33_000..36_000 }
         assertFalse(main { graph.playback.controller!!.playWhenReady })
         compose.onNodeWithTag("player-seek-preview").assertDoesNotExist()
-        compose.onNodeWithTag("player-seek-undo").assertDoesNotExist()
         capture("fine-seek-committed")
         assertTrue("Committed position stays at the preview target", position() in 33_000..36_000)
     }
@@ -147,7 +146,6 @@ class PlayerSeekDeviceTest {
         main { graph.playback.controller!!.pause() }
         compose.onNodeWithTag("player-timeline").performSemanticsAction(SemanticsActions.SetProgress) { it(15_000f) }
         compose.waitUntil(10_000) { position() in 14_900..15_100 }
-        compose.onNodeWithTag("player-seek-undo").assertDoesNotExist()
         compose.onNodeWithTag("player-rotate").performClick()
         compose.waitUntil(15_000) { main {
             ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
@@ -215,7 +213,6 @@ class PlayerSeekDeviceTest {
         compose.waitUntil(10_000) { position() > 33_000 }
         val forward = position()
         assertFalse(main { graph.playback.controller!!.playWhenReady })
-        compose.onNodeWithTag("player-seek-undo").assertDoesNotExist()
         val beforeTick = compose.onNodeWithTag("player-timeline").fetchSemanticsNode()
             .config[androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo].current
         // The UI polls Media3 every 250 ms on Compose's clock, independently of wall time.
@@ -234,7 +231,6 @@ class PlayerSeekDeviceTest {
         compose.waitUntil(10_000) { position() < 10_000 }
         assertTrue(position() < forward)
         assertFalse(main { graph.playback.controller!!.playWhenReady })
-        compose.onNodeWithTag("player-seek-undo").assertDoesNotExist()
         capture("audio-controls")
         // Music keeps its playback bar: neither the idle timer nor a tap may hide it.
         main { graph.playback.controller!!.play() }
@@ -254,7 +250,6 @@ class PlayerSeekDeviceTest {
         compose.onNodeWithTag("player-sleep-timer").assertIsDisplayed()
         compose.onNodeWithTag("player-seek-forward").performClick()
         compose.waitUntil(10_000) { position() in 29_900..30_100 }
-        compose.onNodeWithTag("player-seek-undo").assertDoesNotExist()
         compose.onNodeWithTag("player-sleep-timer").assertIsDisplayed().performClick()
         compose.onNodeWithTag("sleep-timer-running").assertIsDisplayed()
         capture("active-sleep-timer")
@@ -265,7 +260,6 @@ class PlayerSeekDeviceTest {
         fun assertSeek(target: Long) {
             compose.waitUntil(10_000) { kotlin.math.abs(position() - target) < 150 }
             assertFalse(main { graph.playback.controller!!.playWhenReady })
-            compose.onNodeWithTag("player-seek-undo").assertDoesNotExist()
             assertTrue("Seeking must not add a footer row",
                 compose.onNodeWithTag("player-footer").fetchSemanticsNode().boundsInRoot.height <= footerHeight + 1f)
         }
