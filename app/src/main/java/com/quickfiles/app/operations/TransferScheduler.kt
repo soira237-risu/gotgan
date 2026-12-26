@@ -31,7 +31,7 @@ object TransferScheduler {
     }
     @Volatile private var channelReady = false
     fun notification(context: Context, task: FileTask? = null): Notification {
-        // Registering the channel is a binder call; the notification is rebuilt every 500 ms during a transfer.
+        // Registering the channel is a binder call; ProgressThrottle lets a transfer rebuild the notification about every 500 ms.
         if (!channelReady) {
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL, "파일 전송", NotificationManager.IMPORTANCE_LOW))
             channelReady = true
@@ -64,9 +64,10 @@ class TransferJobService : JobService() {
             var drained = false
             try {
                 val graph = AppGraph.get(this@TransferJobService); graph.ready.await()
+                val throttle = ProgressThrottle()
                 do {
                     graph.operations.drain { task ->
-                        if (Build.VERSION.SDK_INT >= 34) setNotification(params, TransferScheduler.NOTIFICATION, TransferScheduler.notification(this@TransferJobService, task), JOB_END_NOTIFICATION_POLICY_REMOVE)
+                        if (Build.VERSION.SDK_INT >= 34 && throttle.allow(task.id, task.state)) setNotification(params, TransferScheduler.NOTIFICATION, TransferScheduler.notification(this@TransferJobService, task), JOB_END_NOTIFICATION_POLICY_REMOVE)
                     }
                 } while (TransferScheduler.networkJob.drainAgain())
                 drained = true
@@ -87,7 +88,8 @@ class TransferWorker(context: Context, params: WorkerParameters) : CoroutineWork
     override suspend fun doWork(): Result {
         setForeground(getForegroundInfo())
         val graph = AppGraph.get(applicationContext); graph.ready.await()
-        graph.operations.drain { task -> applicationContext.getSystemService(NotificationManager::class.java).notify(TransferScheduler.NOTIFICATION, TransferScheduler.notification(applicationContext, task)) }
+        val throttle = ProgressThrottle()
+        graph.operations.drain { task -> if (throttle.allow(task.id, task.state)) applicationContext.getSystemService(NotificationManager::class.java).notify(TransferScheduler.NOTIFICATION, TransferScheduler.notification(applicationContext, task)) }
         return Result.success()
     }
 }

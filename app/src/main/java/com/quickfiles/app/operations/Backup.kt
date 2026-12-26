@@ -90,7 +90,8 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val queued = graph.backups.load().filter { it.enabled }.mapNotNull { rule -> runCatching { graph.backups.run(graph.operations, rule) }.getOrNull() }
         if (queued.isEmpty()) return Result.success()
         setForeground(getForegroundInfo())
-        graph.operations.drain { task -> applicationContext.getSystemService(NotificationManager::class.java).notify(TransferScheduler.NOTIFICATION, TransferScheduler.notification(applicationContext, task)) }
+        val throttle = ProgressThrottle()
+        graph.operations.drain { task -> if (throttle.allow(task.id, task.state)) applicationContext.getSystemService(NotificationManager::class.java).notify(TransferScheduler.NOTIFICATION, TransferScheduler.notification(applicationContext, task)) }
         return Result.success()
     }
 }
