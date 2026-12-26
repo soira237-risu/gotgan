@@ -16,6 +16,8 @@ class FakeJournal : ExplorerDao {
     override suspend fun progress(id: String, bytes: Long, totalBytes: Long, speed: Long, message: String, updated: Long) =
         running(id) { it.copy(bytes = bytes, totalBytes = totalBytes, speed = speed, message = message, updated = updated) }
     override suspend fun progressMessage(id: String, message: String) = running(id) { it.copy(message = message, speed = 0) }
+    override suspend fun counts(id: String, completed: Int, skipped: Int, failed: Int, message: String, updated: Long) =
+        running(id) { it.copy(completed = completed, skipped = skipped, failed = failed, message = message, updated = updated) }
     /** Like the UPDATE ... WHERE state = 'RUNNING' queries: a task in any other state is left alone. */
     private suspend fun running(id: String, change: (FileTask) -> FileTask) = taskRows[id]?.takeIf { it.state == "RUNNING" }?.let { task(change(it)); 1 } ?: 0
     override fun tasks() = taskFlow

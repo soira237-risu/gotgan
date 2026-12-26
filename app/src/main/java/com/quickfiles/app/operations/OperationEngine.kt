@@ -205,8 +205,9 @@ class OperationEngine(
                     task = task.copy(message = readableError(e))
                     recordError(task.kind, "item", e)
                 }
-                task = (dao.task(task.id) ?: task).copy(completed = completed, skipped = skipped, failed = failed, message = task.message, updated = System.currentTimeMillis())
-                dao.task(task); onProgress(task)
+                // Only the counts change per item: the payload is not rewritten, and a pause or cancel stored meanwhile is kept.
+                dao.counts(task.id, completed, skipped, failed, task.message, System.currentTimeMillis())
+                task = dao.task(task.id) ?: task; onProgress(task)
             }
             task = task.copy(state = when { failed > 0 && completed > 0 -> "PARTIAL"; failed > 0 -> "FAILED"; skipped > 0 -> "PARTIAL"; else -> "COMPLETE" },
                 message = if (failed > 0) task.message else "완료 $completed · 건너뜀 $skipped", speed = 0)
