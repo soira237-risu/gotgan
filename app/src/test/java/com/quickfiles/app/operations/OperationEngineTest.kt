@@ -375,10 +375,10 @@ class OperationEngineTest {
     @Test fun sameStorageReplaceRefusesTargetChangedAfterPlanning() = runBlocking {
         seed(); phone.folder("out"); phone.file("out/input.txt", "old")
         var looks = 0
-        // Planning looks at the target twice (conflict, recorded version); the replacement's own check is the third look.
+        // Planning looks at the target once (conflict and recorded version); the replacement's own check is the second look.
         val racing = object : WritableStorageProvider by phone {
             override suspend fun stat(location: StorageLocation): FileEntry {
-                if (location.path == "out/input.txt" && ++looks == 3) phone.file("out/input.txt", "edited elsewhere")
+                if (location.path == "out/input.txt" && ++looks == 2) phone.file("out/input.txt", "edited elsewhere")
                 return phone.stat(location)
             }
         }
