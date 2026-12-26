@@ -64,6 +64,79 @@ class WebDavProviderTest {
         server.enqueue(MockResponse().setResponseCode(412))
         try { p.openRead(file, 3, rev); fail("Must detect external change") } catch (e: StorageException) { assertEquals(StorageError.CONFLICT, e.kind) }
     }
+    @Test fun boundedReadAsksForJustThoseBytesAndAcceptsTheFileEndOrAWholeFile() = runBlocking {
+        val p = provider(); val file = StorageLocation("nas", "a.txt"); val rev = Revision(size = 6, etag = "\"v1\"")
+        server.enqueue(MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 0-3/6").setBody("abcd"))
+        p.openRead(file, 0, rev, 4).use { assertEquals("abcd", it.stream.reader().readText()) }
+        server.takeRequest().let { assertEquals("bytes=0-3", it.getHeader("Range")); assertEquals("\"v1\"", it.getHeader("If-Match")); assertEquals("\"v1\"", it.getHeader("If-Range")) }
+        // Asking past the end gets the bytes up to the end.
+        server.enqueue(MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 3-5/6").setBody("def"))
+        p.openRead(file, 3, rev, 10).use { assertEquals("def", it.stream.reader().readText()) }
+        assertEquals("bytes=3-12", server.takeRequest().getHeader("Range"))
+        // More than asked is still the right bytes; the caller stops where it wanted to.
+        server.enqueue(MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 0-5/6").setBody("abcdef"))
+        p.openRead(file, 0, rev, 4).use { assertEquals("abcd", String(it.stream.readAtMost(4))) }
+        // A server that ignores ranges sends the whole file: fine from byte 0, not from byte 3.
+        server.enqueue(MockResponse().setBody("abcdef"))
+        p.openRead(file, 0, rev, 4).use { assertEquals("abcd", String(it.stream.readAtMost(4))) }
+        server.enqueue(MockResponse().setBody("abcdef"))
+        try { p.openRead(file, 3, rev, 2); fail("Must detect no range") } catch (e: StorageException) { assertEquals(StorageError.UNSUPPORTED, e.kind) }
+        // Without a strong tag only byte 0 can be asked for, and unconditionally, as a whole read is today.
+        server.enqueue(MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 0-1/6").setBody("ab"))
+        p.openRead(file, 0, Revision(size = 6, etag = "W/\"v1\""), 2).use { assertEquals("ab", it.stream.reader().readText()) }
+        repeat(3) { server.takeRequest() }
+        server.takeRequest().let { assertEquals("bytes=0-1", it.getHeader("Range")); assertNull(it.getHeader("If-Range")); assertNull(it.getHeader("If-Match")) }
+        // An empty file has no byte 0: no range when its size is known, an empty read when the server says so.
+        server.enqueue(MockResponse().setBody(""))
+        p.openRead(file, 0, Revision(size = 0, etag = "\"v0\""), 4).use { assertEquals(-1, it.stream.read()) }
+        assertNull(server.takeRequest().getHeader("Range"))
+        server.enqueue(MockResponse().setResponseCode(416).setHeader("Content-Range", "bytes */0"))
+        p.openRead(file, 0, null, 4).use { assertEquals(-1, it.stream.read()) }
+        server.enqueue(MockResponse().setResponseCode(416).setHeader("Content-Range", "bytes */9"))
+        try { p.openRead(file, 0, null, 4); fail("A file that is not empty is out of range only if it changed") } catch (e: StorageException) { assertEquals(StorageError.CONFLICT, e.kind) }
+    }
+    @Test fun boundedReadRejectsAWrongOrShortRange() = runBlocking {
+        val p = provider(); val file = StorageLocation("nas", "a.txt"); val rev = Revision(size = 6, etag = "\"v1\"")
+        suspend fun rejects(kind: StorageError, response: MockResponse, offset: Long = 0) {
+            server.enqueue(response)
+            try { p.openRead(file, offset, rev, 4).close(); fail("Must reject ${response.headers}") } catch (e: StorageException) { assertEquals(kind, e.kind) }
+        }
+        fun partial(range: String?, body: String) = MockResponse().setResponseCode(206).setBody(body).apply { if (range != null) setHeader("Content-Range", range) }
+        rejects(StorageError.CONFLICT, partial("bytes 0-2/6", "abc"))          // shorter than asked, though the file goes on
+        rejects(StorageError.CONFLICT, partial("bytes 1-4/6", "bcde"))         // not where asked
+        rejects(StorageError.CONFLICT, partial("bytes 2-5/6", "cdef"), 3)
+        rejects(StorageError.CONFLICT, partial("bytes 0-3/7", "abcd"))         // another size
+        rejects(StorageError.CONFLICT, partial("bytes 0-6/6", "abcdefg"))      // past the end
+        rejects(StorageError.INVALID_RESPONSE, partial(null, "abcd"))
+        rejects(StorageError.INVALID_RESPONSE, partial("bytes 0-3/*", "abcd"))
+        rejects(StorageError.CONFLICT, partial("bytes 0-3/6", "abcd").setHeader("ETag", "\"v2\""))
+        rejects(StorageError.CONFLICT, MockResponse().setResponseCode(412))
+    }
+    @Test fun aWrappingProviderStillServesBoundedReadsItself() = runBlocking {
+        val inner = provider(); var wrapped = 0
+        val wrapper = object : StorageProvider by inner {
+            override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle { wrapped++; return inner.openRead(location, offset, expected) }
+        }
+        server.enqueue(MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 3-5/6").setBody("def"))
+        wrapper.openRead(StorageLocation("nas", "a.txt"), 3, Revision(size = 6, etag = "\"v1\""), 2).use { assertEquals("de", String(it.stream.readAtMost(2))) }
+        assertEquals(1, wrapped)
+        assertEquals("bytes=3-", server.takeRequest().getHeader("Range"))
+    }
+    @Test fun textPagesAskForOneByteMoreThanTheyShowAndStillSeeTheEnd() = runBlocking {
+        val p = provider(); val entry = FileEntry(StorageLocation("nas", "log.txt"), "log.txt", false, 10)
+        server.enqueue(response(entry("/dav/log.txt", size = "10")))
+        server.enqueue(MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 0-4/10").setBody("abcde"))
+        server.enqueue(response(entry("/dav/log.txt", size = "10")))
+        val first = com.quickfiles.app.viewer.TextDocument.read(p, entry, maximum = 4)
+        assertEquals("abcd", String(first.bytes)); assertFalse(first.complete)
+        server.takeRequest(); assertEquals("bytes=0-4", server.takeRequest().getHeader("Range")); server.takeRequest()
+        server.enqueue(response(entry("/dav/log.txt", size = "10")))
+        server.enqueue(MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 8-9/10").setBody("ij"))
+        server.enqueue(response(entry("/dav/log.txt", size = "10")))
+        val last = com.quickfiles.app.viewer.TextDocument.read(p, entry, maximum = 4, offset = 8)
+        assertEquals("ij", String(last.bytes)); assertTrue(last.complete)
+        server.takeRequest(); assertEquals("bytes=8-12", server.takeRequest().getHeader("Range"))
+    }
     @Test fun transientReadsRetryTwiceButAuthenticationDoesNotRetry() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(503)); server.enqueue(MockResponse().setResponseCode(502)); server.enqueue(response(entry("/dav/", true)))
         assertTrue(provider().list(StorageLocation("nas")).isEmpty())
