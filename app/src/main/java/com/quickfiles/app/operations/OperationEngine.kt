@@ -241,8 +241,9 @@ class OperationEngine(
         dao.item(item.copy(phase = "COMMITTED")); changed.tryEmit(destination.parent()!!)
     }
 
+    /** [listed] is the destination folder's listing, read once by the parent folder of a merge that this run planned itself. */
     private suspend fun transfer(task: String, source: StorageLocation, requested: StorageLocation, policy: ConflictPolicy,
-                                 moving: Boolean, onProgress: (FileTask) -> Unit): Boolean {
+                                 moving: Boolean, onProgress: (FileTask) -> Unit, listed: DestinationListing? = null): Boolean {
         if (source == requested) {
             // Moving onto itself changes nothing. A copy into its own folder needs a new name, which only RENAME gives.
             if (moving) return false
@@ -252,6 +253,7 @@ class OperationEngine(
         val dest = writer(requested.sourceId)
         val id = stableId(task, source.encode() + requested.encode())
         var item = dao.item(id)
+        val plannedNow = item == null
         if (item?.phase == "DONE") return true
         if (item?.phase == "STAGE_CONFLICT") throw StorageException(StorageError.CONFLICT, "임시 파일 이름이 충돌한 작업입니다. 기존 항목을 보존했습니다. 새 작업으로 다시 시도해 주세요.")
         val sourceEntry = src.find(source)
@@ -264,7 +266,9 @@ class OperationEngine(
         }
         var destination = item?.destination?.let(::decodeLocation) ?: requested
         if (item == null) {
-            val conflict = dest.find(destination)
+            // A merge looks a child up in its folder's listing; a name the listing cannot settle is still asked of the server.
+            val hinted = policy == ConflictPolicy.MERGE && listed?.settles(requested) == true
+            val conflict = if (hinted) listed!![requested] else dest.find(destination)
             if (conflict != null) {
                 when (policy) {
                     ConflictPolicy.SKIP -> return false
@@ -273,7 +277,7 @@ class OperationEngine(
                     ConflictPolicy.MERGE -> if (!conflict.isDirectory || !sourceEntry.isDirectory) return false
                 }
             }
-            // The conflict look already tells what is there; a new name was just found free, so it has no version to keep.
+            // The conflict look (the server's, or the folder listing's for a merge) already tells what is there; a new name was just found free, so it has no version to keep.
             item = TaskItem(id, task, source.encode(), destination.encode(), destination.parent()!!.child(".fileexplorer-$id.part").encode(), sourceEntry.revision.encode(), targetRevision = conflict?.takeIf { destination == requested }?.revision?.encode().orEmpty())
             dao.item(item)
         }
@@ -306,11 +310,12 @@ class OperationEngine(
         }
         if (item.phase == "NATIVE_MOVING") throw StorageException(StorageError.CONFLICT, "이전 이동 결과를 확인해 주세요. 작업을 반복하지 않았습니다.")
         if (sourceEntry.isDirectory) {
+            var createdNow = false
             if (dest.find(destination) == null) {
                 if (item.phase == "CREATING") throw StorageException(StorageError.CONFLICT, "이전 폴더 생성 결과가 불확실합니다.")
                 item = item.copy(phase = "CREATING"); dao.item(item)
                 dest.createDirectory(destination)
-                item = item.copy(phase = "DIRECTORY"); dao.item(item)
+                item = item.copy(phase = "DIRECTORY"); dao.item(item); createdNow = true
             } else if (item.phase == "PLANNED" && policy != ConflictPolicy.MERGE) {
                 throw StorageException(StorageError.CONFLICT, "대상 폴더가 다른 작업에서 생성되었습니다.")
             }
@@ -318,10 +323,15 @@ class OperationEngine(
             if (children.any { it.accessError != null }) throw StorageException(StorageError.ACCESS, "읽지 못하는 하위 항목이 있습니다. 원본 폴더를 보존했습니다.")
             if (children.any { isManagedName(it.name) }) throw StorageException(StorageError.BUSY, "폴더 안의 휴지통 또는 임시 작업을 정리한 뒤 다시 시도해 주세요.")
             val snapshot = children.associate { it.name to it.revision }
+            // A merge this run planned reads its destination folder once instead of asking about every child (a backup pass
+            // would otherwise stat each file it already holds). A folder created just now is empty. A resumed folder, or a listing
+            // that fails, asks per child as before; a name that appears after the listing still fails at the check before commit.
+            val listing = if (policy != ConflictPolicy.MERGE || !plannedNow || children.isEmpty()) null else if (createdNow) DestinationListing(emptyList())
+                else try { DestinationListing(dest.list(destination)) } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
             var all = true
             // Copy first, then trash the complete original tree only if every child was verified.
             // A folder link inside the tree is not followed (it can loop or reach outside the folder), so the folder stays partial.
-            for (child in children) if (child.isLinkedDirectory || !transfer(task, child.location, destination.child(child.name), policy, false, onProgress)) all = false
+            for (child in children) if (child.isLinkedDirectory || !transfer(task, child.location, destination.child(child.name), policy, false, onProgress, listing)) all = false
             val after = src.list(source)
             if (after.size != snapshot.size || after.any { snapshot[it.name]?.matches(it.revision) != true }) throw StorageException(StorageError.CONFLICT, "원본 폴더 내용이 변경되었습니다. 원본을 보존했습니다.")
             if (moving && all) {
@@ -760,6 +770,21 @@ class OperationEngine(
             }
             if (!entry.revision.matches(p.stat(source).revision)) throw StorageException(StorageError.CONFLICT, "압축파일이 변경되었습니다. 출력과 원본을 보존했습니다.")
         }
+    }
+
+    /**
+     * A destination folder's entries, listed once. It settles a name only when an entry has exactly that location, or when no
+     * entry matches it even after case folding and Unicode normalization; anything closer (IMG.JPG for img.jpg, NFD for NFC,
+     * a link or an unreadable entry) is left to the server's own stat, since storage that ignores case or form would call it taken.
+     */
+    private class DestinationListing(entries: List<FileEntry>) {
+        private val exact = entries.filter { it.accessError == null && !it.isLink }.associateBy { it.location }
+        private val folded = entries.mapTo(HashSet()) { fold(it.location.path.substringAfterLast('/')) }
+        fun settles(location: StorageLocation) = location in exact || fold(location.path.substringAfterLast('/')) !in folded
+        operator fun get(location: StorageLocation) = exact[location]
+        /** Errs towards a match: Windows also drops trailing dots and spaces, and some servers ignore invisible format characters. */
+        private fun fold(name: String) = java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKC).filter { Character.getType(it) != Character.FORMAT.toInt() }
+            .trimEnd('.', ' ').uppercase(java.util.Locale.ROOT).lowercase(java.util.Locale.ROOT)
     }
 
     companion object {
