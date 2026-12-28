@@ -60,8 +60,22 @@ interface ExplorerDao {
     @Query("DELETE FROM trash WHERE id = :id") suspend fun forgetTrash(id: String)
     @Upsert suspend fun save(value: SavedValue)
     @Query("SELECT * FROM saved_state WHERE `key` = :key") suspend fun saved(key: String): SavedValue?
-    @Query("SELECT * FROM saved_state WHERE `key` LIKE :prefix ORDER BY updated DESC LIMIT :limit") suspend fun savedValues(prefix: String, limit: Int = 100): List<SavedValue>
+    @Query(SavedStateSql.SELECT_LIKE) suspend fun savedValuesLike(prefix: String, limit: Int = 100): List<SavedValue>
+    @Query(SavedStateSql.SELECT_RANGE) suspend fun savedValuesRange(start: String, end: String, limit: Int = 100): List<SavedValue>
+    @Query(SavedStateSql.PRUNE_RANGE) suspend fun pruneSavedRange(start: String, end: String, keep: Int): Int
     @Query("DELETE FROM saved_state WHERE `key` = :key") suspend fun removeSaved(key: String)
+
+    /** Looks up saved rows matching a LIKE prefix, using the primary-key range index when the pattern allows it. */
+    suspend fun savedValues(prefix: String, limit: Int = 100): List<SavedValue> {
+        val range = SavedStatePrefix.rangeForLike(prefix)
+        return if (range != null) savedValuesRange(range.first, range.second, limit) else savedValuesLike(prefix, limit)
+    }
+
+    /** Deletes rows matching an indexable LIKE prefix beyond the newest [keep] rows in one statement. */
+    suspend fun pruneSavedPrefix(prefix: String, keep: Int): Int {
+        val range = SavedStatePrefix.rangeForLike(prefix) ?: return 0
+        return pruneSavedRange(range.first, range.second, keep)
+    }
 }
 
 // Bump VERSION together with a new app/schemas/<version>.json and an ExplorerMigrations step (docs/DATABASE.md).

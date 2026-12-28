@@ -4,7 +4,7 @@ import com.quickfiles.app.data.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 
-class FakeJournal : ExplorerDao {
+open class FakeJournal : ExplorerDao {
     val taskRows = linkedMapOf<String, FileTask>()
     val itemRows = linkedMapOf<String, TaskItem>()
     val trashRows = linkedMapOf<String, TrashItem>()
@@ -31,6 +31,14 @@ class FakeJournal : ExplorerDao {
     override suspend fun forgetTrash(id: String) { trashRows.remove(id); trashFlow.value = trashRows.values.toList() }
     override suspend fun save(value: SavedValue) { savedRows[value.key] = value }
     override suspend fun saved(key: String) = savedRows[key]
-    override suspend fun savedValues(prefix: String, limit: Int) = savedRows.values.filter { it.key.startsWith(prefix.trimEnd('%')) }.take(limit)
+    override suspend fun savedValuesLike(prefix: String, limit: Int) = savedRows.values.filter { it.key.startsWith(prefix.removeSuffix("%")) }
+        .sortedByDescending { it.updated }.take(limit)
+    override suspend fun savedValuesRange(start: String, end: String, limit: Int) = savedRows.values.filter { it.key >= start && it.key < end }
+        .sortedByDescending { it.updated }.take(limit)
+    override suspend fun pruneSavedRange(start: String, end: String, keep: Int): Int {
+        val overflow = savedRows.values.filter { it.key >= start && it.key < end }.sortedByDescending { it.updated }.drop(keep)
+        overflow.forEach { savedRows.remove(it.key) }
+        return overflow.size
+    }
     override suspend fun removeSaved(key: String) { savedRows.remove(key) }
 }

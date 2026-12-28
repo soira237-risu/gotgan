@@ -292,7 +292,11 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
             index = index, offset = offset, direction = direction, anchor = anchor, searchOpen = false, viewportEpoch = it.viewportEpoch + 1, loading = !canUseCache, error = null, selected = emptySet(), query = "", searchResults = null, searching = false, kind = null, date = null, size = null,
             gridOverride = if (it.location == location) it.gridOverride else null, writable = !isLocalSource(location.sourceId) || it.hasPermission) }
         savePosition()
-        if (location.sourceId != VAULT_SOURCE) viewModelScope.launch { graph.dao.save(SavedValue("recent:${location.key}", location.encode())); refreshPlaces() }
+        if (location.sourceId != VAULT_SOURCE) viewModelScope.launch {
+            graph.dao.save(SavedValue("recent:${location.key}", location.encode()))
+            graph.dao.pruneSavedPrefix("recent:%", SavedStatePrefix.RECENT_PLACES_KEEP)
+            refreshPlaces()
+        }
         viewModelScope.launch {
             val remembered = graph.dao.saved(viewKey(location))?.value?.let { it == "grid" }
             if (state.value.location == location) mutableState.update { it.copy(gridOverride = remembered) }
