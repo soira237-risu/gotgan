@@ -154,13 +154,33 @@ class ContentCache(private val root: File, private val kept: (StorageLocation) -
             /** The block the last read landed in, so the many small reads inside one block skip the cache lookup and file open. */
             private var currentStart = -1L
             private var current: ByteArray? = null
+            /** A forward ranged stream kept open across sequential block reads, positioned at [openPos]. */
+            private var openHandle: ReadHandle? = null
+            private var openPos = -1L
             override fun isOpen() = opened
             override fun position() = offset
             override fun position(newPosition: Long): SeekableByteChannel { require(newPosition >= 0); offset = newPosition; return this }
             override fun size() = entry.size
             override fun truncate(size: Long): SeekableByteChannel = throw NonWritableChannelException()
             override fun write(src: ByteBuffer): Int = throw NonWritableChannelException()
-            override fun close() { opened = false; lifetime.cancel(); current = null; fallback?.close() }
+            override fun close() {
+                opened = false
+                lifetime.cancel()
+                current = null
+                try { closeStream() } finally { fallback?.close() }
+            }
+            private fun closeStream() {
+                val handle = openHandle
+                openHandle = null
+                openPos = -1L
+                handle?.close()
+            }
+            private fun discardStream() {
+                val handle = openHandle
+                openHandle = null
+                openPos = -1L
+                if (handle != null) try { handle.close() } catch (_: Exception) {}
+            }
             @Synchronized override fun read(dst: ByteBuffer): Int {
                 check(opened)
                 if (!dst.hasRemaining()) return 0
@@ -177,6 +197,7 @@ class ContentCache(private val root: File, private val kept: (StorageLocation) -
             private fun load(blockStart: Long): ByteArray? {
                 val blockLength = minOf(BLOCK, entry.size - blockStart).toInt()
                 val file = File(folder, "$version.$blockStart.block")
+                if (openHandle != null && openPos != blockStart) discardStream()
                 val bytes = runBlocking(Dispatchers.IO + lifetime) {
                     keyLocks.getOrPut(file.absolutePath) { Mutex() }.withLock {
                         val limit = capacity()
@@ -184,20 +205,56 @@ class ContentCache(private val root: File, private val kept: (StorageLocation) -
                         try {
                             if (!file.exists()) {
                                 try {
-                                    retryRead { provider.openRead(entry.location, blockStart, entry.revision).use { h ->
-                                        val bytes = h.stream.readAtMost(blockLength)
-                                        if (bytes.size != blockLength) throw StorageException(StorageError.NETWORK, "파일 범위를 끝까지 읽지 못했습니다.")
-                                        mutex.withLock { reserve(bytes.size.toLong(), limit); file.writeBytes(bytes) }
-                                        bytes
-                                    } }
+                                    var reused: ByteArray? = null
+                                    if (openHandle != null && openPos == blockStart) {
+                                        val handle = openHandle!!
+                                        var block: ByteArray? = null
+                                        try {
+                                            val read = handle.stream.readAtMost(blockLength)
+                                            if (read.size == blockLength) block = read else discardStream()
+                                        } catch (e: java.io.IOException) { discardStream() }
+                                        if (block != null) {
+                                            openPos = blockStart + blockLength
+                                            if (openPos >= entry.size) discardStream()
+                                            mutex.withLock { reserve(block.size.toLong(), limit); file.writeBytes(block) }
+                                            reused = block
+                                        }
+                                    }
+                                    if (reused != null) reused
+                                    else retryRead {
+                                        val h = provider.openRead(entry.location, blockStart, entry.revision)
+                                        var failed = true
+                                        try {
+                                            val bytes = h.stream.readAtMost(blockLength)
+                                            if (bytes.size != blockLength) throw StorageException(StorageError.NETWORK, "파일 범위를 끝까지 읽지 못했습니다.")
+                                            mutex.withLock { reserve(bytes.size.toLong(), limit); file.writeBytes(bytes) }
+                                            if (blockLength.toLong() == BLOCK && blockStart + blockLength < entry.size) {
+                                                openHandle = h
+                                                openPos = blockStart + blockLength
+                                                failed = false
+                                                bytes
+                                            } else {
+                                                failed = false
+                                                h.close()
+                                                bytes
+                                            }
+                                        } catch (e: Exception) {
+                                            if (failed) try { h.close() } catch (_: Exception) {}
+                                            throw e
+                                        }
+                                    }
                                 } catch (e: Exception) {
                                     if (file.exists()) discard(file)
                                     if (e !is StorageException || e.kind != StorageError.UNSUPPORTED) throw e
+                                    discardStream()
                                     val lease = full(provider, entry)
                                     fallback = LeasedChannel(RandomAccessFile(lease.file, "r").channel, lease)
                                     null
                                 }
-                            } else file.readBytes().also { if (it.size != blockLength) { discard(file); throw StorageException(StorageError.READ, "캐시 블록이 손상되었습니다. 다시 열어 주세요.") } }
+                            } else {
+                                discardStream()
+                                file.readBytes().also { if (it.size != blockLength) { discard(file); throw StorageException(StorageError.READ, "캐시 블록이 손상되었습니다. 다시 열어 주세요.") } }
+                            }
                         } finally { file.setLastModified(System.currentTimeMillis()); unpin(file) }
                     }
                 } ?: return null
