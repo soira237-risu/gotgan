@@ -67,27 +67,73 @@ fun archiveStem(name: String): String {
 object ArchiveSafety {
     const val MAX_ENTRIES = 100000
     const val MAX_OUTPUT = 20L * 1024 * 1024 * 1024
+    private const val PREFIX_CACHE_LIMIT = 200000
     fun path(name: String): String {
-        require(name.isNotBlank() && !name.startsWith('/') && '\\' !in name && ':' !in name && '\u0000' !in name) { "압축파일에 안전하지 않은 경로가 있습니다." }
-        val path = name.trimEnd('/')
-        require(path.split('/').all { it.isNotBlank() && it != "." && it != ".." && it.none { c -> c.code < 32 } }) { "압축파일 경로가 대상 폴더를 벗어납니다." }
-        return path
+        require(name.isNotBlank()) { "압축파일에 안전하지 않은 경로가 있습니다." }
+        require(name[0] != '/') { "압축파일에 안전하지 않은 경로가 있습니다." }
+        var i = 0
+        while (i < name.length) {
+            val c = name[i]
+            require(c != '\\' && c != ':' && c != '\u0000') { "압축파일에 안전하지 않은 경로가 있습니다." }
+            i++
+        }
+        var end = name.length
+        while (end > 0 && name[end - 1] == '/') end--
+        require(end > 0) { "압축파일 경로가 대상 폴더를 벗어납니다." }
+        var start = 0
+        i = 0
+        while (i <= end) {
+            if (i == end || name[i] == '/') {
+                val length = i - start
+                require(length > 0) { "압축파일 경로가 대상 폴더를 벗어납니다." }
+                require(!(length == 1 && name[start] == '.')) { "압축파일 경로가 대상 폴더를 벗어납니다." }
+                require(!(length == 2 && name[start] == '.' && name[start + 1] == '.')) { "압축파일 경로가 대상 폴더를 벗어납니다." }
+                var nonBlank = false
+                var j = start
+                while (j < i) {
+                    val c = name[j]
+                    require(c.code >= 32) { "압축파일 경로가 대상 폴더를 벗어납니다." }
+                    if (!c.isWhitespace()) nonBlank = true
+                    j++
+                }
+                require(nonBlank) { "압축파일 경로가 대상 폴더를 벗어납니다." }
+                start = i + 1
+            }
+            i++
+        }
+        return if (end == name.length) name else name.substring(0, end)
     }
     @JvmName("validateZip")
     fun validate(entries: List<ZipArchiveEntry>) = validate(entries.map(::item))
     fun validate(entries: List<ArchiveItem>) {
         require(entries.size <= MAX_ENTRIES) { "압축파일 항목은 최대 10만 개까지 지원합니다." }
-        val seen = HashSet<String>(); var bytes = 0L
+        val capacity = minOf(entries.size * 2, 262144).coerceAtLeast(16)
+        val seen = HashSet<String>(capacity)
+        val files = HashSet<String>(capacity)
+        val nested = ArrayList<String>()
+        var bytes = 0L
         for (entry in entries) {
             val path = path(entry.name)
             require(seen.add(path)) { "중복 경로가 있는 압축파일입니다." }
             require(!entry.link && !entry.encrypted) { "심볼릭 링크와 암호화 압축파일은 지원하지 않습니다." }
             if (entry.size > 0) { require(entry.size <= MAX_OUTPUT - bytes) { "압축 해제 총량이 20GiB를 초과합니다." }; bytes += entry.size }
+            if (!entry.isDirectory) files.add(path)
+            if (path.indexOf('/') >= 0) nested.add(path)
         }
-        val files = entries.filterNot { it.isDirectory }.map { path(it.name) }.toSet()
-        for (entry in entries) {
-            val segments = path(entry.name).split('/')
-            for (i in 1 until segments.size) require(segments.take(i).joinToString("/") !in files) { "파일과 폴더 경로가 충돌하는 압축파일입니다." }
+        if (files.isEmpty() || nested.isEmpty()) return
+        val checkedPrefixes = HashSet<String>(minOf(nested.size * 2, 131072).coerceAtLeast(16))
+        for (p in nested) {
+            var slash = p.lastIndexOf('/')
+            while (slash > 0) {
+                val prefix = p.substring(0, slash)
+                if (checkedPrefixes.size < PREFIX_CACHE_LIMIT) {
+                    if (!checkedPrefixes.add(prefix)) break
+                } else if (prefix in checkedPrefixes) {
+                    break
+                }
+                require(prefix !in files) { "파일과 폴더 경로가 충돌하는 압축파일입니다." }
+                slash = p.lastIndexOf('/', slash - 1)
+            }
         }
     }
     internal fun item(entry: ZipArchiveEntry) = ArchiveItem(entry.name, entry.isDirectory, entry.size, entry.crc, entry.isUnixSymlink, entry.generalPurposeBit.usesEncryption())
