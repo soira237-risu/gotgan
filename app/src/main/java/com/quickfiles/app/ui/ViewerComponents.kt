@@ -171,9 +171,12 @@ internal fun PdfDocumentView(preview: PreviewState, model: ExplorerViewModel) {
     val dark = LocalThemeExtras.current.dark
     var tone by rememberSaveable(dark) { mutableStateOf(if (dark) PageTone.DIM else PageTone.ORIGINAL) }
     LaunchedEffect(preview.entry.id) {
-        val saved = model.graph.dao.saved("pdf:${preview.entry.id}")?.value?.toIntOrNull() ?: 0
-        if (pdf.pages > 0) list.scrollToItem(saved.coerceIn(0, pdf.pages - 1))
-        snapshotFlow { list.firstVisibleItemIndex }.distinctUntilChanged().collect { index -> model.graph.dao.save(SavedValue("pdf:${preview.entry.id}", index.toString())) }
+        val key = "pdf:${preview.entry.id}"
+        val saved = model.graph.dao.saved(key)?.value?.toIntOrNull()
+        if (saved != null && pdf.pages > 0) list.scrollToItem(saved.coerceIn(0, pdf.pages - 1))
+        persistPdfPages(snapshotFlow { list.firstVisibleItemIndex }, initialSaved = saved) { index ->
+            model.graph.dao.save(SavedValue(key, index.toString()))
+        }
     }
     // Toolbar: page jump, zoom and page tone as capsules, matching the other viewers.
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
