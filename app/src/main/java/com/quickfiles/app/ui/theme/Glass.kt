@@ -105,8 +105,44 @@ val LocalBackdrop = staticCompositionLocalOf<Backdrop?> { null }
  * by [Backdrop.frame] re-records the shared parent and re-runs this draw; either way the window
  * draws on every vsync while nothing moves.
  */
-fun Modifier.backdropSource(backdrop: Backdrop): Modifier =
-    onGloballyPositioned { backdrop.origin = it.positionInRoot() }
+/** Backdrop blur needs `RenderEffect`, which exists only on API 31+. Older versions draw the tint alone. */
+internal fun supportsBackdropBlur(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+    sdkInt >= Build.VERSION_CODES.S
+
+/**
+ * Keeps one blur effect per distinct pixel radius, so redraws that only advance [Backdrop.frame]
+ * do not allocate a new `BlurEffect` or reassign `RenderNode.renderEffect` on every frame.
+ * [getIfChanged] returns null when the current radius was already applied to this cache's layer.
+ */
+internal class BlurEffectCache<T : Any>(private val create: (Float) -> T) {
+    private var cachedPx: Float = Float.NaN
+    private var cached: T? = null
+
+    fun get(px: Float): T {
+        val current = cached
+        if (current != null && same(px, cachedPx)) return current
+        return create(px).also {
+            cachedPx = px
+            cached = it
+        }
+    }
+
+    fun getIfChanged(px: Float): T? {
+        val current = cached
+        if (current != null && same(px, cachedPx)) return null
+        return create(px).also {
+            cachedPx = px
+            cached = it
+        }
+    }
+
+    private fun same(a: Float, b: Float): Boolean = a == b || (a.isNaN() && b.isNaN())
+}
+
+fun Modifier.backdropSource(backdrop: Backdrop): Modifier {
+    // On API < 31 no glass reads the recorded layer, so skip the full-screen offscreen recording entirely.
+    if (!supportsBackdropBlur()) return this
+    return onGloballyPositioned { backdrop.origin = it.positionInRoot() }
         .graphicsLayer {}
         .drawWithContent {
             backdrop.layer.record { this@drawWithContent.drawContent() }
@@ -115,17 +151,20 @@ fun Modifier.backdropSource(backdrop: Backdrop): Modifier =
             // itself and redraw the whole source every frame. Only the glass sampling the backdrop should follow it.
             Snapshot.withoutReadObservation { backdrop.frame++ }
         }
+}
 
 /** Real blur of the recorded backdrop on API 31+; older versions keep the translucent tint only. */
 @Composable
 fun Modifier.backdropBlur(backdrop: Backdrop? = LocalBackdrop.current, radius: Dp = 24.dp): Modifier {
-    if (backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
+    if (backdrop == null || !supportsBackdropBlur()) return this
     val blur = rememberGraphicsLayer()
     var origin by remember { mutableStateOf(Offset.Zero) }
+    // Keyed on the layer: a replaced GraphicsLayer starts with no renderEffect and must receive it on first draw.
+    val effects = remember(blur) { BlurEffectCache { px -> BlurEffect(px, px, TileMode.Clamp) } }
     return onGloballyPositioned { origin = it.positionInRoot() }.drawBehind {
         backdrop.frame // Re-sample whenever the source redraws.
         val px = radius.toPx()
-        blur.renderEffect = BlurEffect(px, px, TileMode.Clamp)
+        effects.getIfChanged(px)?.let { blur.renderEffect = it }
         blur.record {
             drawRect(backdrop.fill)
             translate(backdrop.origin.x - origin.x, backdrop.origin.y - origin.y) { drawLayer(backdrop.layer) }
