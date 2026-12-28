@@ -223,7 +223,20 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
         }
         /** The file name, without extension, under which [entry]'s thumbnail of [size] is kept; a new version gets a new name. */
         internal fun key(entry: FileEntry, size: Int) = hash("${entry.id}:${entry.size}:${entry.modified}:${entry.etag}:$size")
-        private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+        private val sha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+        private const val HEX = "0123456789abcdef"
+        private fun hash(value: String): String {
+            val md = sha256.get()!!
+            md.reset()
+            val bytes = md.digest(value.toByteArray(Charsets.UTF_8))
+            val chars = CharArray(bytes.size * 2)
+            for (i in bytes.indices) {
+                val b = bytes[i].toInt() and 0xff
+                chars[i * 2] = HEX[b ushr 4]
+                chars[i * 2 + 1] = HEX[b and 0x0f]
+            }
+            return String(chars)
+        }
 
         fun decodeScaled(bytes: ByteArray, size: Int): Bitmap? {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -247,7 +260,8 @@ internal class RangedStream(private val blocks: RangedBlocks, private val length
     private var mark = 0L
     /** A read error other than the budget running out; EXIF readers swallow it, so it is kept here. */
     var failure: Exception? = null; private set
-    override fun read(): Int { val one = ByteArray(1); return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xff }
+    private val one = ByteArray(1)
+    override fun read(): Int = if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xff
     override fun read(b: ByteArray, off: Int, len: Int): Int {
         if (len == 0) return 0
         val n = try { blocks.readAt(position, b, off, len) } catch (e: Exception) { if (e !is RangedBlocks.OverBudget) failure = e; throw e }
@@ -278,9 +292,11 @@ internal class RangedBlocks(private val provider: StorageProvider, private val e
     private val budget: Long = MediaThumbnails.REMOTE_BUDGET, private val block: Long = 256 * 1024L, private val kept: Int = 8) {
     class OverBudget : IOException("thumbnail read budget exceeded")
     private val blocks = LinkedHashMap<Long, ByteArray>(kept, .75f, true)
+    private var active: ReadHandle? = null
+    private var activePos = 0L
     var fetched = 0L; private set
 
-    fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+    @Synchronized fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         if (position < 0 || position >= length) return -1
         var copied = 0
         while (copied < size && position + copied < length) {
@@ -298,13 +314,57 @@ internal class RangedBlocks(private val provider: StorageProvider, private val e
 
     private fun block(start: Long): ByteArray = blocks[start] ?: run {
         val want = minOf(block, length - start).toInt()
-        if (fetched + want > budget) throw OverBudget()
-        val bytes = runBlocking { provider.openRead(entry.location, start, entry.revision).use { it.stream.readAtMost(want) } }
+        if (fetched + want > budget) { closeActive(); throw OverBudget() }
+        val bytes = fetch(start, want)
         fetched += bytes.size
         blocks[start] = bytes
         if (blocks.size > kept) blocks.remove(blocks.keys.first())
         bytes
     }
 
-    fun close() { blocks.clear() }
+    /** Reads the block from the open forward handle when it sits exactly at [start], else reopens a ranged read. */
+    private fun fetch(start: Long, want: Int): ByteArray {
+        val handle = active
+        if (handle != null) {
+            if (activePos == start) {
+                try {
+                    val bytes = runBlocking { handle.stream.readAtMost(want) }
+                    if (bytes.size == want || start + bytes.size >= length) {
+                        advance(start + bytes.size)
+                        return bytes
+                    }
+                } catch (_: IOException) {
+                    // The reused connection dropped mid-block; reopen below at the exact block offset.
+                } catch (e: Throwable) {
+                    closeActive()
+                    throw e
+                }
+            }
+            closeActive()
+        }
+        val opened = runBlocking { provider.openRead(entry.location, start, entry.revision) }
+        val bytes = try {
+            runBlocking { opened.stream.readAtMost(want) }
+        } catch (e: Throwable) {
+            runCatching { opened.close() }
+            throw e
+        }
+        active = opened
+        advance(start + bytes.size)
+        return bytes
+    }
+
+    private fun advance(position: Long) {
+        activePos = position
+        if (activePos >= length) closeActive()
+    }
+
+    private fun closeActive() {
+        val handle = active ?: return
+        active = null
+        activePos = 0L
+        runCatching { handle.close() }
+    }
+
+    @Synchronized fun close() { closeActive(); blocks.clear() }
 }
