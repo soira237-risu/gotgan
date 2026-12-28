@@ -114,15 +114,53 @@ object NaturalNameOrder : Comparator<String> {
     private fun skipZeros(s: String, from: Int, end: Int): Int { var k = from; while (k < end - 1 && s[k] == '0') k++; return k }
 }
 
+private val NameAscendingComparator = Comparator<FileEntry> { a, b ->
+    if (a.isDirectory != b.isDirectory) (if (a.isDirectory) -1 else 1) else NaturalNameOrder.compare(a.name, b.name)
+}
+private val NameDescendingComparator = Comparator<FileEntry> { a, b ->
+    if (a.isDirectory != b.isDirectory) (if (a.isDirectory) -1 else 1) else NaturalNameOrder.compare(b.name, a.name)
+}
+private val DateAscendingComparator = Comparator<FileEntry> { a, b ->
+    if (a.isDirectory != b.isDirectory) {
+        if (a.isDirectory) -1 else 1
+    } else {
+        val d = java.lang.Long.compare(a.modified ?: Long.MIN_VALUE, b.modified ?: Long.MIN_VALUE)
+        if (d != 0) d else NaturalNameOrder.compare(a.name, b.name)
+    }
+}
+private val DateDescendingComparator = Comparator<FileEntry> { a, b ->
+    if (a.isDirectory != b.isDirectory) {
+        if (a.isDirectory) -1 else 1
+    } else {
+        val d = java.lang.Long.compare(b.modified ?: Long.MIN_VALUE, a.modified ?: Long.MIN_VALUE)
+        if (d != 0) d else NaturalNameOrder.compare(b.name, a.name)
+    }
+}
+private val SizeAscendingComparator = Comparator<FileEntry> { a, b ->
+    if (a.isDirectory != b.isDirectory) {
+        if (a.isDirectory) -1 else 1
+    } else {
+        val d = java.lang.Long.compare(a.size ?: Long.MIN_VALUE, b.size ?: Long.MIN_VALUE)
+        if (d != 0) d else NaturalNameOrder.compare(a.name, b.name)
+    }
+}
+private val SizeDescendingComparator = Comparator<FileEntry> { a, b ->
+    if (a.isDirectory != b.isDirectory) {
+        if (a.isDirectory) -1 else 1
+    } else {
+        val d = java.lang.Long.compare(b.size ?: Long.MIN_VALUE, a.size ?: Long.MIN_VALUE)
+        if (d != 0) d else NaturalNameOrder.compare(b.name, a.name)
+    }
+}
+
 fun sortedEntries(entries: List<FileEntry>, order: SortOrder): List<FileEntry> = sortedEntries(entries, SortSpec(order))
 fun sortedEntries(entries: List<FileEntry>, spec: SortSpec): List<FileEntry> {
-    val names = Comparator<FileEntry> { a, b -> NaturalNameOrder.compare(a.name, b.name) }
-    val fields = when (spec.order) {
-        SortOrder.NAME -> names
-        SortOrder.DATE -> compareBy<FileEntry> { it.modified ?: Long.MIN_VALUE }.then(names)
-        SortOrder.SIZE -> compareBy<FileEntry> { it.size ?: Long.MIN_VALUE }.then(names)
+    val comparator = when (spec.order) {
+        SortOrder.NAME -> if (spec.direction == SortDirection.ASCENDING) NameAscendingComparator else NameDescendingComparator
+        SortOrder.DATE -> if (spec.direction == SortDirection.ASCENDING) DateAscendingComparator else DateDescendingComparator
+        SortOrder.SIZE -> if (spec.direction == SortDirection.ASCENDING) SizeAscendingComparator else SizeDescendingComparator
     }
-    return entries.sortedWith(compareByDescending<FileEntry> { it.isDirectory }.then(if (spec.direction == SortDirection.DESCENDING) fields.reversed() else fields))
+    return entries.sortedWith(comparator)
 }
 
 enum class StorageError { ACCESS, AUTH, TLS, NOT_FOUND, NETWORK, UNSUPPORTED, TOO_LARGE, INVALID_RESPONSE, READ, CONFLICT, NO_SPACE, BUSY }

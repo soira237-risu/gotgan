@@ -775,8 +775,21 @@ class OperationEngine(
     }
 
     companion object {
-        private val managedName = Regex("\\.fileexplorer-(?:trash-)?[a-f0-9-]{36}(?:\\.part)?")
-        fun isManagedName(name: String) = managedName.matches(name)
+        private const val MANAGED_PREFIX = ".fileexplorer-"
+        fun isManagedName(name: String): Boolean {
+            if (name.length < 50 || !name.startsWith(MANAGED_PREFIX)) return false
+            var i = MANAGED_PREFIX.length
+            if (name.startsWith("trash-", startIndex = i)) i += 6
+            val rem = name.length - i
+            if (rem != 36 && rem != 41) return false
+            if (rem == 41 && !name.endsWith(".part")) return false
+            val end = i + 36
+            for (k in i until end) {
+                val c = name[k]
+                if (!(c in 'a'..'f' || c in '0'..'9' || c == '-')) return false
+            }
+            return true
+        }
         fun requireDestination(source: StorageLocation, destination: StorageLocation) {
             require(source.path.isNotEmpty()) { "저장소 루트는 복사하거나 이동할 수 없습니다." }
             require(source.sourceId != destination.sourceId || !(destination.path == source.path || destination.path.startsWith(source.path + "/"))) { "원본 폴더 안으로 복사하거나 이동할 수 없습니다." }
