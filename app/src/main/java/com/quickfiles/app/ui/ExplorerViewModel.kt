@@ -1211,8 +1211,10 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         mutableState.update { it.copy(handoff = Handoff(if (items.size == 1) "받은 파일" else "받은 파일 ${items.size}개", title = title)) }
         handing = viewModelScope.launch {
             try {
+                val pacer = ProgressPacer()
                 val locations = graph.repository.inbox.receive(getApplication<Application>().contentResolver, items) { bytes, total ->
-                    mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = bytes, total = total)) else it }
+                    // Same 100 ms pace as the other hand-off dialogs; every chunk would recompose the workspace thousands of times.
+                    if (pacer.shouldEmit(bytes, total)) mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = bytes, total = total)) else it }
                 }
                 if (generation == handoffGeneration) ready(locations) else graph.repository.inbox.discard(locations)
             } catch (e: CancellationException) { throw e }
