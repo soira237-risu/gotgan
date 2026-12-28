@@ -22,8 +22,11 @@ internal fun BatchRenameDialog(model: ExplorerViewModel, dismiss: () -> Unit) {
     var replace by rememberSaveable { mutableStateOf("") }
     var start by rememberSaveable { mutableStateOf("1") }
     val state by model.state.collectAsStateWithLifecycle()
-    val plan = remember(template, find, replace, start, state.selected, state.entries) {
-        model.renamePlan(template, find, replace, start.toIntOrNull() ?: 1)
+    val context = remember(state.selected, state.entries, state.searchResults) {
+        model.renameContext()
+    }
+    val plan = remember(context, template, find, replace, start) {
+        context.plan(template, find, replace, start.toIntOrNull() ?: 1)
     }
     AlertDialog(onDismissRequest = dismiss, title = { Text("${plan.items.size}개 이름 변경") }, modifier = Modifier.testTag("batch-rename"), text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

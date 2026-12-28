@@ -848,8 +848,10 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         if (state.value.entries.any { it.name.equals(name, ignoreCase = true) }) { notice("같은 이름의 항목이 이미 있습니다."); return }
         enqueue("NEWFILE", emptyList(), folder.child(name))
     }
+    fun renameContext(): BatchRenameContext =
+        BatchRename.prepare(selection(), state.value.entries)
     fun renamePlan(template: String, find: String, replace: String, start: Int): RenamePlan =
-        BatchRename.plan(selection(), state.value.entries, template, find, replace, start)
+        renameContext().plan(template, find, replace, start)
     fun batchRename(plan: RenamePlan) {
         if (!plan.valid) return
         val names = JSONObject().apply { plan.renames.forEach { put(it.entry.location.encode(), it.name) } }
