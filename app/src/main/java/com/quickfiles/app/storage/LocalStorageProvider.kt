@@ -51,7 +51,12 @@ class LocalStorageProvider(
         if (location.path.isEmpty()) return root
         val expected = File(root, location.path)
         if (Files.isSymbolicLink(expected.toPath())) throwSymlink()
-        val file = expected.canonicalFile
+        val file = try {
+            expected.canonicalFile
+        } catch (e: java.io.IOException) {
+            if (hasSymbolicLink(location.path)) throwSymlink()
+            throw e
+        }
         // On a case-sensitive file system, a different canonical path means a symlink was resolved (or a symlink
         // target is missing). On case-insensitive storage it may just be the on-disk casing. Run the exact segment
         // walk only in that uncommon case so symlink rejection and error precedence stay identical.
