@@ -2,7 +2,11 @@ package com.quickfiles.app.viewer
 
 import com.quickfiles.app.storage.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.io.IOException
 import java.nio.CharBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -32,6 +36,186 @@ data class TextDocument(val bytes: ByteArray, val complete: Boolean, val revisio
         require(encoded.remaining() + prefix.size <= EDIT_LIMIT) { "저장할 내용이 4MiB를 초과합니다." }
         return prefix + ByteArray(encoded.remaining()).also { encoded.get(it) }
     }
+
+    class Session(
+        private val provider: StorageProvider,
+        private val entry: FileEntry,
+        private val maxCachedChunks: Int = 4,
+        private val maxCachedBytes: Int = 4 * CHUNK,
+    ) : Closeable {
+        private data class CacheKey(val offset: Long, val maximum: Int, val cp949: Boolean, val encodingName: String?)
+
+        private val mutex = Mutex()
+        @Volatile private var closed = false
+        private val handleLock = Any()
+        private var activeHandle: ReadHandle? = null
+        private var streamNextOffset: Long = -1L
+        private var carryOver: ByteArray = ByteArray(0)
+        private var cachedRevision: Revision? = null
+        private var cachedBytes: Int = 0
+        private val cache = LinkedHashMap<CacheKey, TextDocument>(8, 0.75f, true)
+
+        private fun closeStream() = synchronized(handleLock) {
+            val h = activeHandle
+            activeHandle = null
+            streamNextOffset = -1L
+            carryOver = ByteArray(0)
+            if (h != null) runCatching { h.close() }
+        }
+
+        override fun close() {
+            closed = true
+            closeStream()
+            synchronized(handleLock) {
+                cache.clear()
+                cachedBytes = 0
+            }
+        }
+
+        private fun shouldKeepStream(revision: Revision, fellBackFromUnsupported: Boolean): Boolean =
+            fellBackFromUnsupported || !provider.capabilities.rangedRead ||
+                (provider !is FileBackedProvider && revision.strongEtag == null)
+
+        suspend fun read(
+            maximum: Int = CHUNK,
+            cp949: Boolean = false,
+            offset: Long = 0,
+            expected: Revision? = null,
+            encodingName: String? = null,
+        ): TextDocument = mutex.withLock {
+            withContext(Dispatchers.IO) {
+                val revision = retryRead { provider.stat(entry.location).revision }
+                if (expected != null && !expected.matches(revision)) {
+                    synchronized(handleLock) { cache.clear(); cachedBytes = 0 }
+                    closeStream()
+                    throw StorageException(StorageError.CONFLICT, "읽는 동안 파일이 변경되었습니다. 다시 열어 주세요.")
+                }
+                if (cachedRevision != null && !cachedRevision!!.matches(revision)) {
+                    synchronized(handleLock) { cache.clear(); cachedBytes = 0 }
+                    closeStream()
+                }
+                cachedRevision = revision
+                val key = CacheKey(offset, maximum, cp949, encodingName)
+                if (!closed) {
+                    val hit = synchronized(handleLock) { cache[key] }
+                    if (hit != null) return@withContext hit
+                }
+
+                var handle: ReadHandle? = null
+                var bytes: ByteArray? = null
+                var eof = false
+                var fellBack = false
+
+                val existing = if (!closed && offset == streamNextOffset) activeHandle else null
+                if (existing != null) {
+                    try {
+                        val output = ByteArrayOutputStream()
+                        if (carryOver.isNotEmpty()) output.write(carryOver)
+                        val buffer = ByteArray(32 * 1024)
+                        while (output.size() <= maximum) {
+                            ensureActive()
+                            val n = existing.stream.read(buffer, 0, minOf(buffer.size, maximum + 1 - output.size()))
+                            if (n < 0) { eof = true; break }
+                            output.write(buffer, 0, n)
+                        }
+                        bytes = output.toByteArray()
+                        handle = existing
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        if (e is IOException) {
+                            closeStream()
+                        } else {
+                            throw e
+                        }
+                    }
+                }
+
+                if (bytes == null) {
+                    closeStream()
+                    val opened = try {
+                        retryRead { provider.openRead(entry.location, offset, revision) }
+                    } catch (e: StorageException) {
+                        if (offset <= 0 || e.kind != StorageError.UNSUPPORTED) throw e
+                        fellBack = true
+                        val full = retryRead { provider.openRead(entry.location, 0, revision) }
+                        try {
+                            var left = offset
+                            val buffer = ByteArray(128 * 1024)
+                            while (left > 0) {
+                                ensureActive()
+                                val n = full.stream.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+                                if (n < 0) throw StorageException(StorageError.CONFLICT, "파일 크기가 변경되었습니다.")
+                                left -= n
+                            }
+                            full
+                        } catch (error: Exception) { full.close(); throw error }
+                    }
+                    try {
+                        val output = ByteArrayOutputStream()
+                        val buffer = ByteArray(32 * 1024)
+                        while (output.size() <= maximum) {
+                            ensureActive()
+                            val n = opened.stream.read(buffer, 0, minOf(buffer.size, maximum + 1 - output.size()))
+                            if (n < 0) { eof = true; break }
+                            output.write(buffer, 0, n)
+                        }
+                        bytes = output.toByteArray()
+                        handle = opened
+                    } catch (error: Exception) {
+                        opened.close()
+                        throw error
+                    }
+                }
+
+                val data = bytes
+                val h = handle!!
+                if (!revision.matches(retryRead { provider.stat(entry.location).revision })) {
+                    synchronized(handleLock) { cache.clear(); cachedBytes = 0 }
+                    val wasActive = h === activeHandle
+                    closeStream()
+                    if (!wasActive) runCatching { h.close() }
+                    throw StorageException(StorageError.CONFLICT, "읽는 동안 파일이 변경되었습니다. 다시 열어 주세요.")
+                }
+
+                var doc = TextDocument(if (data.size > maximum) data.copyOf(maximum) else data, eof, revision, cp949, offset, encodingName)
+                if (!eof) doc = doc.copy(bytes = doc.bytes.copyOf(completePrefix(doc)))
+
+                if (!eof && shouldKeepStream(revision, fellBack)) {
+                    val closeNow = synchronized(handleLock) {
+                        if (closed) {
+                            true
+                        } else {
+                            activeHandle = h
+                            streamNextOffset = offset + doc.bytes.size
+                            carryOver = data.copyOfRange(doc.bytes.size, data.size)
+                            false
+                        }
+                    }
+                    if (closeNow) runCatching { h.close() }
+                } else {
+                    val wasActive = synchronized(handleLock) { h === activeHandle }
+                    if (wasActive) closeStream() else runCatching { h.close() }
+                }
+
+                if (!closed && doc.bytes.size <= maxCachedBytes) {
+                    synchronized(handleLock) {
+                        val previous = cache.put(key, doc)
+                        if (previous != null) cachedBytes -= previous.bytes.size
+                        cachedBytes += doc.bytes.size
+                        val iterator = cache.entries.iterator()
+                        while (cache.size > maxCachedChunks || cachedBytes > maxCachedBytes) {
+                            if (!iterator.hasNext()) break
+                            val eldest = iterator.next()
+                            cachedBytes -= eldest.value.bytes.size
+                            iterator.remove()
+                        }
+                    }
+                }
+                doc
+            }
+        }
+    }
+
     companion object {
         const val CHUNK = 1024 * 1024
         const val EDIT_LIMIT = 4 * CHUNK
