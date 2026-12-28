@@ -599,10 +599,25 @@ class OperationEngine(
     }
     private suspend fun deleteTree(w: WritableStorageProvider, location: StorageLocation) {
         coroutineContext.ensureActive()
-        val entry = w.stat(location)
+        deleteEntry(w, w.stat(location))
+    }
+
+    private suspend fun deleteEntry(w: WritableStorageProvider, entry: FileEntry) {
+        coroutineContext.ensureActive()
         // A link to a folder is deleted as a link; walking into it would delete the target's files.
-        if (entry.isDirectory && !entry.isLink) for (child in w.list(location)) deleteTree(w, child.location)
-        w.delete(location, w.stat(location).revision)
+        if (entry.isDirectory && !entry.isLink) {
+            // WebDAV removes a folder and its contents together in one request; the children must not be listed first.
+            if (w.deletesRecursively) {
+                w.delete(entry.location, entry.revision)
+                return
+            }
+            val children = w.list(entry.location)
+            // Some listings (a broken link) carry no usable version, so read it before deleting.
+            for (child in children) deleteEntry(w, if (child.accessError != null) w.stat(child.location) else child)
+            // Removing children changes the folder timestamp, so its own delete needs the fresh version.
+            val revision = if (children.isEmpty()) entry.revision else w.stat(entry.location).revision
+            w.delete(entry.location, revision)
+        } else w.delete(entry.location, entry.revision)
     }
 
     private suspend fun saveText(task: String, data: JSONObject, destination: StorageLocation) {
