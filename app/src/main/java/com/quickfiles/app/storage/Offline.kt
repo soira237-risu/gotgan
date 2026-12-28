@@ -25,8 +25,15 @@ interface FileBackedProvider : StorageProvider {
 }
 
 /** One kept file: where it came from, which version was kept, and the copy itself. */
-data class KeptFile(val origin: StorageLocation, val revision: Revision, val file: File, val saved: Long) {
-    val location: StorageLocation get() = StorageLocation(OFFLINE_SOURCE, "${file.parentFile!!.name}/${file.name}")
+data class KeptFile(
+    val origin: StorageLocation,
+    val revision: Revision,
+    val file: File,
+    val saved: Long,
+    val folderId: String = file.parentFile!!.name,
+    val size: Long = file.length(),
+) {
+    val location: StorageLocation get() = StorageLocation(OFFLINE_SOURCE, "$folderId/${file.name}")
 }
 
 /**
@@ -36,24 +43,62 @@ data class KeptFile(val origin: StorageLocation, val revision: Revision, val fil
 class OfflineStore(root: File) {
     val root: File = root.canonicalFile
     val provider = OfflineProvider(this)
+    /** One immutable view of the kept copies: by server key, by offline folder id, and their total size. */
+    private data class Index(val byOrigin: Map<String, KeptFile>, val byFolder: Map<String, KeptFile>, val totalBytes: Long)
+    private val lock = Any()
     private val state = MutableStateFlow<Map<String, KeptFile>>(emptyMap())
+    private val bytesState = MutableStateFlow(0L)
+    @Volatile private var index = Index(emptyMap(), emptyMap(), 0L)
     /** Kept files by their server location key. */
     val kept: StateFlow<Map<String, KeptFile>> = state.asStateFlow()
+    /** Total bytes the kept copies take, updated with [kept] so UI never stats every file on recomposition. */
+    val usedBytesFlow: StateFlow<Long> = bytesState.asStateFlow()
 
     init { reload() }
 
     fun reload() {
-        state.value = root.listFiles().orEmpty().filter { it.isDirectory && it.name.matches(ID) }.mapNotNull(::read).associateBy { it.origin.key }
+        synchronized(lock) {
+            val byOrigin = root.listFiles().orEmpty().filter { it.isDirectory && it.name.matches(ID) }.mapNotNull(::read).associateBy { it.origin.key }
+            publish(Index(byOrigin, byOrigin.values.associateBy { it.folderId }, byOrigin.values.sumOf { it.size }))
+        }
     }
 
     /** The kept copy of a server file, if there is one. */
-    fun copyOf(origin: StorageLocation): KeptFile? = state.value[origin.key]
+    fun copyOf(origin: StorageLocation): KeptFile? = index.byOrigin[origin.key]
 
     /**
      * Downloads [entry] from [provider] and keeps it, replacing an older kept version only once the new one is complete.
      * The server version is checked again at the end so a file changed mid-download is not kept half old, half new.
      */
     suspend fun keep(provider: StorageProvider, entry: FileEntry, progress: (Long, Long?) -> Unit = { _, _ -> }): KeptFile = withContext(Dispatchers.IO) {
+        val kept = download(provider, entry, progress)
+        commit(listOf(kept))
+        kept
+    }
+
+    /**
+     * Keeps several files while publishing one index update, so a batch does not copy the whole map once per file.
+     * Progress is cumulative over the batch. Files already finished stay kept if a later one fails or is cancelled.
+     */
+    suspend fun keepAll(
+        entries: List<FileEntry>,
+        providerFor: suspend (StorageLocation) -> StorageProvider,
+        progress: (Long, Long?) -> Unit = { _, _ -> },
+    ): List<KeptFile> = withContext(Dispatchers.IO) {
+        val keptFiles = ArrayList<KeptFile>(entries.size)
+        val total = if (entries.all { it.size != null }) entries.sumOf { it.size ?: 0L } else null
+        var done = 0L
+        try {
+            for (entry in entries) {
+                val kept = download(providerFor(entry.location), entry) { bytes, _ -> progress(done + bytes, total) }
+                keptFiles += kept
+                done += kept.size
+            }
+        } finally { commit(keptFiles) }
+        keptFiles
+    }
+
+    private suspend fun download(provider: StorageProvider, entry: FileEntry, progress: (Long, Long?) -> Unit): KeptFile {
         require(!entry.isDirectory)
         require(!isDeviceSource(entry.location.sourceId)) { "이미 휴대폰에 있는 파일입니다." }
         val current = provider.stat(entry.location)
@@ -80,25 +125,61 @@ class OfflineStore(root: File) {
                 .put("size", current.size ?: -1).put("modified", current.modified ?: -1).put("etag", current.etag ?: JSONObject.NULL).put("saved", saved).toString())
             folder.deleteRecursively()
             check(staging.renameTo(folder)) { "보관한 파일을 확정하지 못했습니다." }
-            val kept = read(folder) ?: error("보관한 파일을 확정하지 못했습니다.")
-            state.value = state.value + (kept.origin.key to kept)
-            kept
+            return read(folder) ?: error("보관한 파일을 확정하지 못했습니다.")
         } finally { staging.deleteRecursively() }
+    }
+
+    private fun commit(files: List<KeptFile>) {
+        if (files.isEmpty()) return
+        synchronized(lock) {
+            val byOrigin = LinkedHashMap(index.byOrigin)
+            val byFolder = LinkedHashMap(index.byFolder)
+            var total = index.totalBytes
+            for (kept in files) {
+                val old = byOrigin.put(kept.origin.key, kept)
+                if (old != null) {
+                    byFolder.remove(old.folderId)
+                    total -= old.size
+                }
+                byFolder[kept.folderId] = kept
+                total += kept.size
+            }
+            publish(Index(byOrigin, byFolder, total))
+        }
     }
 
     /** Forgets kept copies by server location; the server files are untouched. */
     suspend fun remove(origins: Collection<StorageLocation>) = withContext(Dispatchers.IO) {
         origins.forEach { File(root, id(it)).deleteRecursively() }
-        state.value = state.value - origins.map { it.key }.toSet()
+        val keys = origins.map { it.key }.toSet()
+        synchronized(lock) {
+            val byOrigin = LinkedHashMap(index.byOrigin)
+            val byFolder = LinkedHashMap(index.byFolder)
+            var total = index.totalBytes
+            var removed = false
+            for (key in keys) {
+                val old = byOrigin.remove(key) ?: continue
+                byFolder.remove(old.folderId)
+                total -= old.size
+                removed = true
+            }
+            if (removed) publish(Index(byOrigin, byFolder, total))
+        }
     }
 
-    /** Total bytes the kept copies take. */
-    fun usedBytes(): Long = state.value.values.sumOf { it.file.length() }
+    /** Total bytes the kept copies take, kept as a running total from the last load and changes. */
+    fun usedBytes(): Long = index.totalBytes
 
     internal fun byLocation(location: StorageLocation): KeptFile? {
         require(location.sourceId == OFFLINE_SOURCE)
         val folder = location.path.substringBefore('/')
-        return state.value.values.firstOrNull { it.file.parentFile!!.name == folder }
+        return index.byFolder[folder]
+    }
+
+    private fun publish(next: Index) {
+        index = next
+        state.value = next.byOrigin
+        bytesState.value = next.totalBytes
     }
 
     private fun read(folder: File): KeptFile? = runCatching {
@@ -106,7 +187,7 @@ class OfflineStore(root: File) {
         val file = folder.listFiles().orEmpty().single { it.isFile && it.name != ORIGIN }
         KeptFile(StorageLocation(origin.getString("source"), origin.getString("path")),
             Revision(origin.optLong("size", -1).takeIf { it >= 0 }, origin.optLong("modified", -1).takeIf { it >= 0 }, origin.optString("etag").takeIf { !origin.isNull("etag") && it.isNotEmpty() }),
-            file, origin.optLong("saved"))
+            file, origin.optLong("saved"), folder.name, file.length())
     }.getOrNull()
 
     companion object {
