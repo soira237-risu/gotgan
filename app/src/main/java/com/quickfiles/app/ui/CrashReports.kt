@@ -20,8 +20,6 @@ import com.quickfiles.app.ui.icons.Symbols
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.text.DateFormat
-import java.util.Date
 
 /** Settings section listing the crash reports kept on this device, with view, share and delete. */
 @Composable
@@ -43,7 +41,7 @@ internal fun CrashReportsSection(log: CrashLog) {
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(Symbols.Error, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.error)
                 Column(Modifier.weight(1f)) {
-                    Text(DateFormat.getDateTimeInstance().format(Date(report.time)), style = MaterialTheme.typography.bodyLarge)
+                    Text(UiDateFormats.formatDefaultDateTime(report.time), style = MaterialTheme.typography.bodyLarge)
                     Text(report.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
                 }
             }
