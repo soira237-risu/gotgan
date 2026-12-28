@@ -134,6 +134,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     // observed ExplorerState until scrolling settles or the browser changes context.
     private var pendingViewport: ViewportAnchor? = null
     private var imageLease: ContentCache.Lease? = null
+    private var textSession: TextDocument.Session? = null
     private val sharing = mutableListOf<ContentCache.Lease>()
     private val handoffs = mutableListOf<ContentCache.Lease>()
     private var handing: Job? = null
@@ -526,7 +527,12 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                 val lease = if (entry.isImage) graph.cache.full(source, entry, if (isLocalSource(entry.location.sourceId)) Long.MAX_VALUE else IMAGE_LIMIT, progress) else null
                 if (generation != viewGeneration) { lease?.close(); return@launch }
                 imageLease = lease
-                val document = if (entry.isText) TextDocument.read(source, entry) else null
+                var pendingSession: TextDocument.Session? = null
+                val document = if (entry.isText) {
+                    val session = TextDocument.Session(source, entry)
+                    pendingSession = session
+                    try { session.read() } catch (e: Exception) { pendingSession = null; runCatching { session.close() }; throw e }
+                } else null
                 val text = document?.let { TextPreview(it.bytes, !it.complete) }
                 // Opened documents belong to this load until the preview state takes them; a cancelled or
                 // superseded load closes them, or the PDF process binding and cache pins would leak.
@@ -536,10 +542,13 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                     archive = if (entry.isArchive) ArchiveDocument.open(graph.cache.channel(source, entry), ArchiveFormat.detect(entry.name) ?: ArchiveFormat.Zip) else null
                     val decoded = withContext(Dispatchers.Default) { document?.decode().orEmpty() }
                     if (generation == viewGeneration) {
+                        textSession = pendingSession
+                        pendingSession = null
                         mutableState.update { it.copy(preview = it.preview?.copy(loading = false, asset = lease?.file, text = text, document = document, decodedText = decoded, pdf = pdf, archive = archive)) }
                         handedOver = true
                     }
                 } finally {
+                    pendingSession?.let { s -> graph.scope.launch { runCatching { s.close() } } }
                     if (!handedOver && (pdf != null || archive != null)) { val p = pdf; val a = archive; graph.scope.launch { p?.close(); a?.close() } }
                 }
             } catch (e: CancellationException) { throw e }
@@ -551,6 +560,9 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         lastViewedImageId = null
         viewing?.cancel(); viewGeneration++
         imageLease?.close(); imageLease = null
+        val s = textSession
+        textSession = null
+        if (s != null) graph.scope.launch { runCatching { s.close() } }
         val old = state.value.preview
         if (old?.pdf != null || old?.archive != null) graph.scope.launch { old.pdf?.close(); old.archive?.close() }
         mutableState.update { it.copy(preview = null) }
@@ -567,7 +579,8 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         viewing = viewModelScope.launch {
             try {
                 val maximum = if (document.complete && document.start == 0L) TextDocument.EDIT_LIMIT else TextDocument.CHUNK
-                val doc = TextDocument.read(provider(preview.entry.location.sourceId), preview.entry, maximum, cp949, expected = document.revision)
+                val doc = textSession?.read(maximum, cp949, 0, document.revision)
+                    ?: TextDocument.read(provider(preview.entry.location.sourceId), preview.entry, maximum, cp949, expected = document.revision)
                 val decoded = withContext(Dispatchers.Default) { doc.decode() }
                 if (generation == viewGeneration) mutableState.update { it.copy(preview = preview.copy(loading = false, cp949 = cp949, decodedText = decoded, document = doc, text = TextPreview(doc.bytes, !doc.complete))) }
             } catch (e: CancellationException) { throw e }
@@ -795,7 +808,8 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                 // History changes only once the chunk is shown, so a failed or cancelled read leaves '이전' where it was.
                 val offset = if (forEdit) 0 else if (previous) textHistory.lastOrNull() ?: 0 else old.start + old.bytes.size
                 val maximum = if (forEdit) TextDocument.EDIT_LIMIT else TextDocument.CHUNK
-                val doc = TextDocument.read(provider(current.entry.location.sourceId), current.entry, maximum, current.cp949, offset, old.revision, old.charset.name())
+                val doc = textSession?.read(maximum, current.cp949, offset, old.revision, old.charset.name())
+                    ?: TextDocument.read(provider(current.entry.location.sourceId), current.entry, maximum, current.cp949, offset, old.revision, old.charset.name())
                 val decoded = withContext(Dispatchers.Default) { doc.decode() }
                 if (generation == viewGeneration) {
                     mutableState.update { it.copy(preview = current.copy(loading = false, document = doc, text = TextPreview(doc.bytes, !doc.complete), decodedText = decoded)) }
@@ -1275,5 +1289,11 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     }
 
     fun cancelOpenWith() { handoffGeneration++; handing?.cancel(); handing = null; mutableState.update { it.copy(handoff = null) } }
-    override fun onCleared() { closePreview(); sharing.forEach { it.close() }; handoffs.forEach { it.close() }; super.onCleared() }
+    override fun onCleared() {
+        closePreview()
+        val s = textSession
+        textSession = null
+        if (s != null) graph.scope.launch { runCatching { s.close() } }
+        sharing.forEach { it.close() }; handoffs.forEach { it.close() }; super.onCleared()
+    }
 }
