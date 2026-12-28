@@ -12,7 +12,16 @@ object FileFormats {
         "mts", "m2ts", "m2t", "avi", "divx", "vob", "mpe", "f4v")
     val audio = setOf("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "m4b", "oga", "amr",
         "ac3", "ec3", "eac3", "mka", "weba", "mp2", "mpa", "awb")
-    fun extension(name: String) = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    fun extension(name: String): String {
+        val dot = name.lastIndexOf('.')
+        if (dot < 0 || dot == name.lastIndex) return ""
+        val start = dot + 1
+        for (i in start until name.length) {
+            val c = name[i]
+            if (c in 'A'..'Z' || c.code >= 128) return name.substring(start).lowercase(Locale.ROOT)
+        }
+        return name.substring(start)
+    }
     fun isImage(name: String) = extension(name) in images
     fun isRawImage(name: String) = extension(name) in rawImages
     fun isText(name: String) = extension(name) in texts
