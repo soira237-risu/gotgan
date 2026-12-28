@@ -28,6 +28,11 @@ class FakeJournal : ExplorerDao {
     override suspend fun trash(item: TrashItem) { trashRows[item.id] = item; trashFlow.value = trashRows.values.toList() }
     override suspend fun trash(id: String) = trashRows[id]
     override fun trashItems() = trashFlow
+    override fun activeTrashItems() = trashFlow.map { rows -> rows.filter { it.state != "RESTORED" }.sortedByDescending { it.deleted } }
+    override suspend fun hasActiveTrashUnder(source: String, prefix: String, upper: String) =
+        trashRows.values.any { it.state != "RESTORED" && it.source == source && it.directory >= prefix && it.directory < upper }
+    override suspend fun hasActiveTrashForSource(source: String) =
+        trashRows.values.any { it.source == source && it.state != "RESTORED" }
     override suspend fun forgetTrash(id: String) { trashRows.remove(id); trashFlow.value = trashRows.values.toList() }
     override suspend fun save(value: SavedValue) { savedRows[value.key] = value }
     override suspend fun saved(key: String) = savedRows[key]

@@ -162,8 +162,7 @@ internal fun TasksPanel(model: ExplorerViewModel) {
 
 @Composable
 internal fun TrashPanel(model: ExplorerViewModel) {
-    val records by remember(model) { model.graph.dao.trashItems() }.collectAsStateWithLifecycle(emptyList())
-    val items = records.filter { it.state != "RESTORED" }
+    val items by remember(model) { model.graph.dao.activeTrashItems() }.collectAsStateWithLifecycle(emptyList())
     var chosen by remember { mutableStateOf(setOf<String>()) }
     // Only rows still in the trash count, so a restored or purged item can never be queued again.
     val selected = chosen intersect items.mapTo(HashSet()) { it.id }

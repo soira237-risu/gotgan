@@ -57,6 +57,9 @@ interface ExplorerDao {
     @Upsert suspend fun trash(item: TrashItem)
     @Query("SELECT * FROM trash WHERE id = :id") suspend fun trash(id: String): TrashItem?
     @Query("SELECT * FROM trash ORDER BY deleted DESC") fun trashItems(): Flow<List<TrashItem>>
+    @Query("SELECT * FROM trash WHERE state != 'RESTORED' ORDER BY deleted DESC") fun activeTrashItems(): Flow<List<TrashItem>>
+    @Query("SELECT EXISTS(SELECT 1 FROM trash WHERE state != 'RESTORED' AND source = :source AND directory >= :prefix AND directory < :upper LIMIT 1)") suspend fun hasActiveTrashUnder(source: String, prefix: String, upper: String): Boolean
+    @Query("SELECT EXISTS(SELECT 1 FROM trash WHERE state != 'RESTORED' AND source = :source LIMIT 1)") suspend fun hasActiveTrashForSource(source: String): Boolean
     @Query("DELETE FROM trash WHERE id = :id") suspend fun forgetTrash(id: String)
     @Upsert suspend fun save(value: SavedValue)
     @Query("SELECT * FROM saved_state WHERE `key` = :key") suspend fun saved(key: String): SavedValue?
