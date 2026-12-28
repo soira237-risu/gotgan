@@ -304,9 +304,10 @@ internal fun ViewerTrashAction(preview: PreviewState, model: ExplorerViewModel, 
 @Composable
 private fun ThumbnailStrip(preview: PreviewState, model: ExplorerViewModel, modifier: Modifier = Modifier) {
     val state by model.state.collectAsStateWithLifecycle()
-    val images = remember(state.entries, state.query, state.searchResults, state.kind, state.date, state.size) { model.visibleEntries().filter { it.isImage } }
-    val index = images.indexOfFirst { it.id == preview.entry.id }
+    val gallery = remember(state.entries, state.query, state.searchResults, state.kind, state.date, state.size) { ImageGalleryIndex.from(model.visibleEntries()) }
+    val index = gallery.indexOf(preview.entry.id)
     if (index < 0) return
+    val images = gallery.images
     val window = images.subList((index - 4).coerceAtLeast(0), (index + 5).coerceAtMost(images.size))
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("${index + 1} / ${images.size}", style = MaterialTheme.typography.labelMedium, color = Color.White.copy(alpha = .85f))
@@ -337,9 +338,9 @@ internal fun ImagePreviewScreen(preview: PreviewState, model: ExplorerViewModel,
     var stripVisible by remember { mutableStateOf(false) }
     // Read before the effect below records this image: which side the previous one was on.
     val enterFrom = remember(preview.entry.id) {
-        val images = model.state.value.entries.filter { it.isImage }
-        val from = images.indexOfFirst { it.id == model.lastViewedImageId }
-        val to = images.indexOfFirst { it.id == preview.entry.id }
+        val gallery = model.imageGallery(model.state.value.entries)
+        val from = gallery.indexOf(model.lastViewedImageId)
+        val to = gallery.indexOf(preview.entry.id)
         if (from < 0 || to < 0 || from == to) 0f else if (to > from) 1f else -1f
     }
     LaunchedEffect(preview.entry.id) {

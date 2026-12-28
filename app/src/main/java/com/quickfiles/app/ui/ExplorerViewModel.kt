@@ -118,6 +118,9 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     val state = mutableState.asStateFlow()
     private var selectionResolver: SelectionResolver? = null
     private val folders = LinkedHashMap<String, FolderSnapshot>()
+    /** Cached image positions and neighbours for the current folder listing; rebuilt only when the entries list changes. */
+    private val entryGallery = ImageGalleryIndex.Cache()
+    internal fun imageGallery(source: List<FileEntry>): ImageGalleryIndex = entryGallery.of(source)
     private var browsing: Job? = null
     private var viewing: Job? = null
     private var editing: Job? = null
@@ -280,6 +283,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         rememberFolder()
         searching?.cancel(); searchGeneration++; searchReturn = null
         closePreview()
+        entryGallery.clear()
         textHistory.clear()
         browsing?.cancel()
         val generation = ++browseGeneration
@@ -326,6 +330,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         searching?.cancel(); searchGeneration++; persisting?.cancel(); searchReturn = null
         browsing?.cancel(); browseGeneration++
         closePreview()
+        entryGallery.clear()
         mutableState.update { it.copy(location = null, entries = emptyList(), loading = false, error = null, selected = emptySet(), query = "", searchOpen = false, searchResults = null, kind = null, date = null, size = null, gridOverride = null) }
         saved["source"] = null
         viewModelScope.launch { graph.dao.removeSaved("tab:$tabId") }
@@ -500,9 +505,9 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         textHistory.clear()
         viewing?.cancel()
         val generation = ++viewGeneration
-        val images = state.value.entries.filter { it.isImage }
-        val position = images.indexOfFirst { it.id == entry.id }
-        mutableState.update { it.copy(preview = PreviewState(entry, previous = images.getOrNull(position - 1), next = if (position >= 0) images.getOrNull(position + 1) else null)) }
+        val gallery = imageGallery(state.value.entries)
+        val (previous, next) = gallery.neighbors(entry.id)
+        mutableState.update { it.copy(preview = PreviewState(entry, previous = previous, next = next)) }
         if (!entry.isImage && !entry.isText && !entry.isPdf && !entry.isArchive) {
             mutableState.update { it.copy(preview = it.preview?.copy(loading = false, error = "이 파일 형식은 내장 뷰어에서 지원하지 않습니다. 다른 앱으로 열어 주세요.", unsupported = true)) }
             return
