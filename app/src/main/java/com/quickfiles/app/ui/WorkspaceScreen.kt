@@ -42,8 +42,6 @@ import com.quickfiles.app.storage.*
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
-import java.text.DateFormat
-import java.util.Date
 
 internal fun taskKindLabel(kind: String) = when (kind) { "COPY" -> "복사"; "BACKUP" -> "자동 백업"; "MOVE" -> "이동"; "RENAME" -> "이름 변경"; "TRASH" -> "휴지통 이동"; "RESTORE" -> "복원"; "PURGE" -> "영구 삭제"; "MKDIR" -> "폴더 생성"; "NEWFILE" -> "파일 생성"; "SAVE", "SAVE_AS" -> "텍스트 저장"; "ZIP" -> "ZIP 만들기"; "EXTRACT" -> "압축 해제"; else -> kind }
 
@@ -183,7 +181,7 @@ internal fun TrashPanel(model: ExplorerViewModel) {
                 Text(item.name, style = MaterialTheme.typography.bodyLarge)
                 Text("${model.sourceName(item.source)} / ${item.original}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 val status = when (item.state) { "TRASHED" -> "보관 중"; "PREPARING" -> "보관 확인 중"; "RESTORING" -> "복원 확인 중"; "PURGING" -> "삭제 확인 중"; else -> "상태 확인 필요" }
-                Text("${DateFormat.getDateTimeInstance().format(Date(item.deleted))} · $status", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("${UiDateFormats.formatDefaultDateTime(item.deleted)} · $status", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (checked) Box(Modifier.size(26.dp).background(MaterialTheme.colorScheme.primary, CircleShape), contentAlignment = Alignment.Center) {
                 Icon(Symbols.Check, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onPrimary)
@@ -253,7 +251,7 @@ private fun FileInfo(entry: FileEntry, model: ExplorerViewModel) {
         size = try { model.folderSize(entry).let { (bytes, files) -> "${formatBytes(bytes)} · 파일 ${files}개" } }
             catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { "크기를 계산하지 못했습니다. ${readableError(e)}" }
     }
-    Text("${entry.name}\n${model.sourceName(entry.location.sourceId)} / ${entry.location.path}\n$size\n${entry.modified?.let { time -> DateFormat.getDateTimeInstance().format(Date(time)) }.orEmpty()}",
+    Text("${entry.name}\n${model.sourceName(entry.location.sourceId)} / ${entry.location.path}\n$size\n${entry.modified?.let(UiDateFormats::formatDefaultDateTime).orEmpty()}",
         Modifier.testTag("file-info"))
     if (!entry.isDirectory) ChecksumSection(entry, model)
 }
@@ -403,7 +401,7 @@ private fun BackupSettings(model: ExplorerViewModel) {
                 }
                 Text(when {
                     last != null && last.state in com.quickfiles.app.operations.BackupRules.ACTIVE -> "백업 중 · ${last.message}"
-                    last != null -> "마지막 백업 ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(last.updated))} · ${last.message}"
+                    last != null -> "마지막 백업 ${UiDateFormats.formatShortDateTime(last.updated)} · ${last.message}"
                     else -> "아직 백업하지 않았습니다."
                 }, style = MaterialTheme.typography.bodySmall, color = if (last?.state == "FAILED") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

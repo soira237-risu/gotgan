@@ -16,8 +16,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.quickfiles.app.storage.FileEntry
 import com.quickfiles.app.ui.icons.Symbols
-import java.text.DateFormat
-import java.util.Date
 
 /** Files opened in Gotgan, and files that recently appeared on the phone (downloads, photos, recordings). */
 @Composable
@@ -51,7 +49,7 @@ private fun RecentRow(entry: FileEntry, model: ExplorerViewModel, open: () -> Un
         Column(Modifier.weight(1f)) {
             Text(entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
             val place = "${model.sourceName(entry.location.sourceId)} / ${entry.location.parent()?.path.orEmpty()}"
-            val detail = listOfNotNull(entry.size?.let(::formatBytes), entry.modified?.let { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it)) }).joinToString(" · ")
+            val detail = listOfNotNull(entry.size?.let(::formatBytes), entry.modified?.let(UiDateFormats::formatShortDateTime)).joinToString(" · ")
             Text(if (detail.isEmpty()) place else "$place · $detail", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         ToolIcon(Symbols.FolderFilled, "‘${entry.name}’ 위치 열기", reveal)

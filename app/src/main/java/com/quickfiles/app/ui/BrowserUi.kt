@@ -61,8 +61,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withPermit
-import java.text.DateFormat
-import java.util.Date
 
 @Composable
 internal fun ToolIcon(icon: ImageVector, label: String, onClick: () -> Unit, enabled: Boolean = true, modifier: Modifier = Modifier) {
@@ -709,7 +707,7 @@ private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewMod
         val configuration = androidx.compose.ui.platform.LocalConfiguration.current
         val detail = remember(entry, relativeRoot, configuration, kept) {
             if (relativeRoot != null) entry.location.path.removePrefix(relativeRoot).trimStart('/')
-            else listOfNotNull(if (kept) "기기에 보관됨" else null, if (entry.isDirectory) "폴더" else entry.size?.let(::formatBytes), entry.modified?.let { DateFormat.getDateInstance(DateFormat.SHORT).format(Date(it)) }).joinToString(" · ")
+            else listOfNotNull(if (kept) "기기에 보관됨" else null, if (entry.isDirectory) "폴더" else entry.size?.let(::formatBytes), entry.modified?.let(UiDateFormats::formatShortDate)).joinToString(" · ")
         }
         Text(if (grid) entry.accessError ?: detail else detail, modifier = detailSlot, style = MaterialTheme.typography.bodySmall, color = if (grid && entry.accessError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (!grid) entry.accessError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 2) }
