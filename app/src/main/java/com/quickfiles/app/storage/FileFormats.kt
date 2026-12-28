@@ -22,9 +22,10 @@ object FileFormats {
         }
         return name.substring(start)
     }
+    private val subtitleExtensions = setOf("srt", "vtt")
     fun isImage(name: String) = extension(name) in images
     fun isRawImage(name: String) = extension(name) in rawImages
     fun isText(name: String) = extension(name) in texts
     fun isEditableText(name: String) = extension(name) == "txt"
-    fun isSubtitle(name: String) = extension(name) in setOf("srt", "vtt")
+    fun isSubtitle(name: String) = extension(name) in subtitleExtensions
 }

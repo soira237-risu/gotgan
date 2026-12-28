@@ -68,9 +68,9 @@ class PlaybackConnection(private val context: Context) {
             PlaybackCommands.beginSession,
             Bundle().apply { putString(PlaybackCommands.ARG_SESSION_ID, sessionId) },
         )) { "새 재생 세션을 시작하지 못했습니다." }
-        val list = siblings.filter { if (entry.isVideo) it.isVideo else it.isAudio }.ifEmpty { listOf(entry) }
+        val list = playlistFor(entry, siblings)
         val start = list.indexOfFirst { it.id == entry.id }.coerceAtLeast(0)
-        val subtitleFolders = siblings.filter { !it.isDirectory && com.quickfiles.app.storage.FileFormats.isSubtitle(it.name) }.groupBy { it.location.parent() }
+        val subtitleFolders = subtitleFoldersByParent(siblings)
         list.forEach { item -> options.subtitles[item.id] = subtitleFolders[item.location.parent()].orEmpty() }
         val retained = list.map { it.id }.toSet()
         options.subtitles.keys.retainAll(retained)
