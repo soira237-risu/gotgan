@@ -144,6 +144,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     private var volumeRefresh: Job? = null
     /** A phone folder's own modified time when its cached listing was read; a folder that still shows it needs no relist. */
     private val folderStamps = HashMap<String, Long>()
+    private val visibleCache = VisibleEntriesCache()
     private suspend fun folderStamp(source: StorageProvider, location: StorageLocation): Long? =
         if (!isLocalSource(location.sourceId)) null
         else try { source.stat(location).modified } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
@@ -659,9 +660,11 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     /** A confirmation that something worked: shown briefly as a snackbar above the dock. */
     fun inform(message: String) { mutableState.update { it.copy(toast = Toast(message)) } }
     fun toastShown(id: Long) { mutableState.update { if (it.toast?.id == id) it.copy(toast = null) else it } }
-    fun visibleEntries(): List<FileEntry> = filters().let { filters ->
-        val now = System.currentTimeMillis()
-        (state.value.searchResults ?: state.value.entries).filter { (settings.value.showHidden || !it.name.startsWith('.')) && it.name.contains(state.value.query, ignoreCase = true) && filters.matches(it, now) }
+    fun visibleEntries(): List<FileEntry> {
+        val current = state.value
+        val entries = current.searchResults ?: current.entries
+        return visibleCache.get(entries, settings.value.showHidden, current.query,
+            SearchFilters(current.kind, current.date, current.size), System.currentTimeMillis())
     }
     fun select(entry: FileEntry) { mutableState.update { it.copy(selected = if (entry.id in it.selected) it.selected - entry.id else it.selected + entry.id) } }
     internal fun paintSelection(ids: Set<String>, selecting: Boolean, origin: ExplorerState) {

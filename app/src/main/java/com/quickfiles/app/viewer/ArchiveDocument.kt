@@ -40,18 +40,38 @@ sealed interface ArchiveFormat {
 
     companion object {
         fun detect(name: String): ArchiveFormat? {
-            val lower = name.lowercase(Locale.ROOT)
-            fun ends(vararg suffixes: String) = suffixes.firstOrNull { lower.endsWith(it) && lower.length > it.length }
-            return when {
-                ends(".zip", ".cbz") != null -> Zip
-                ends(".7z", ".cb7") != null -> SevenZ
-                ends(".tar", ".cbt") != null -> Tar(null)
-                ends(".tar.gz", ".tgz") != null -> Tar(Compression.GZIP)
-                ends(".tar.xz", ".txz") != null -> Tar(Compression.XZ)
-                ends(".tar.bz2", ".tbz2", ".tbz") != null -> Tar(Compression.BZIP2)
-                ends(".tar.zst", ".tzst") != null -> Tar(Compression.ZSTD)
-                else -> listOf(".gz" to Compression.GZIP, ".xz" to Compression.XZ, ".bz2" to Compression.BZIP2, ".zst" to Compression.ZSTD)
-                    .firstOrNull { (suffix, _) -> ends(suffix) != null }?.let { (suffix, compression) -> Single(compression, name.dropLast(suffix.length)) }
+            // Every supported suffix ends in one of these characters; rejecting other endings
+            // keeps a folder of photos and videos free of string allocation and suffix scans.
+            if (name.isEmpty()) return null
+            val raw = name[name.length - 1]
+            val last = if (raw in 'A'..'Z') raw + 32 else raw
+            fun ends(suffix: String) = name.length > suffix.length && name.endsWith(suffix, ignoreCase = true)
+            return when (last) {
+                'z' -> when {
+                    ends(".cbz") -> Zip
+                    ends(".7z") -> SevenZ
+                    ends(".tar.gz") || ends(".tgz") -> Tar(Compression.GZIP)
+                    ends(".tar.xz") || ends(".txz") -> Tar(Compression.XZ)
+                    ends(".tbz") -> Tar(Compression.BZIP2)
+                    ends(".gz") -> Single(Compression.GZIP, name.dropLast(3))
+                    ends(".xz") -> Single(Compression.XZ, name.dropLast(3))
+                    else -> null
+                }
+                'p' -> if (ends(".zip")) Zip else null
+                '7' -> if (ends(".cb7")) SevenZ else null
+                'r' -> if (ends(".tar")) Tar(null) else null
+                't' -> when {
+                    ends(".cbt") -> Tar(null)
+                    ends(".tar.zst") || ends(".tzst") -> Tar(Compression.ZSTD)
+                    ends(".zst") -> Single(Compression.ZSTD, name.dropLast(4))
+                    else -> null
+                }
+                '2' -> when {
+                    ends(".tar.bz2") || ends(".tbz2") -> Tar(Compression.BZIP2)
+                    ends(".bz2") -> Single(Compression.BZIP2, name.dropLast(4))
+                    else -> null
+                }
+                else -> null
             }
         }
     }
