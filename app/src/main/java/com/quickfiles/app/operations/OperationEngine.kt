@@ -736,7 +736,7 @@ class OperationEngine(
         val snapshot = dao.item(snapshotId)
         if (snapshot != null && !decodeRevision(snapshot.revision).matches(entry.revision)) throw StorageException(StorageError.CONFLICT, "압축파일이 변경되었습니다. 기존 출력은 보존했습니다.")
         if (snapshot == null) dao.item(TaskItem(snapshotId, task, source.encode(), destination.encode(), "", entry.revision.encode()))
-        val names = (0 until selected.length()).map { ArchiveSafety.path(selected.getString(it)) }.toSet()
+        val names = HashSet<String>(selected.length() * 2).apply { for (i in 0 until selected.length()) add(ArchiveSafety.path(selected.getString(i))) }
         ArchiveDocument.open(requireNotNull(openChannel).invoke(p, entry), com.quickfiles.app.viewer.ArchiveFormat.detect(entry.name) ?: com.quickfiles.app.viewer.ArchiveFormat.Zip).use { archive ->
             createFolder(task, destination)
             val folders = hashSetOf("")
@@ -751,7 +751,7 @@ class OperationEngine(
             for (item in archive.entries) {
                 coroutineContext.ensureActive()
                 val path = ArchiveSafety.path(item.name)
-                if (names.none { path == it || path.startsWith("$it/") }) continue
+                if (!isSelectedArchivePath(path, names)) continue
                 if (item.isDirectory) { parents(path); continue }
                 parents(path.substringBeforeLast('/', ""))
                 val target = StorageLocation(destination.sourceId, destination.path + "/" + path)
@@ -870,4 +870,16 @@ internal class GuardedZipOutputStream(
     override fun close() { out.close() }
 
     companion object { const val BUFFER_SIZE = 256 * 1024 }
+}
+
+/** True when [path] is one of [selected] or inside one selected folder, matching exact path segments only. */
+internal fun isSelectedArchivePath(path: String, selected: Set<String>): Boolean {
+    if (selected.isEmpty()) return false
+    if (path in selected) return true
+    var slash = path.indexOf('/')
+    while (slash >= 0) {
+        if (path.substring(0, slash) in selected) return true
+        slash = path.indexOf('/', slash + 1)
+    }
+    return false
 }
