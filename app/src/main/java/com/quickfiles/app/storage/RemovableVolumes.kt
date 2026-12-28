@@ -9,9 +9,13 @@ import android.os.Environment
 import android.os.storage.StorageManager
 import android.os.storage.StorageVolume
 import android.provider.Settings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
@@ -40,28 +44,39 @@ fun volumeSourceId(uuid: String?, directory: File): String {
  * Tracks mounted removable volumes. With all-files access an app may read and write a public
  * volume's directory (`/storage/XXXX-XXXX`) directly, so each one becomes a [LocalStorageProvider].
  */
-class RemovableVolumes(context: Context) {
+class RemovableVolumes(context: Context, private val scope: CoroutineScope? = null) {
     private val app = context.applicationContext
     private val manager: StorageManager? = app.getSystemService(StorageManager::class.java)
     private val mutable = MutableStateFlow<List<RemovableVolume>>(emptyList())
     val volumes: StateFlow<List<RemovableVolume>> = mutable.asStateFlow()
     private val providers = HashMap<String, Pair<File, LocalStorageProvider>>()
+    private val refreshRequests = Channel<Unit>(Channel.CONFLATED)
 
     init {
         val manager = manager
         if (manager != null) {
-            refresh()
+            if (scope != null) {
+                scope.launch(Dispatchers.IO) { for (ignored in refreshRequests) refresh() }
+            }
+            refreshAsync()
             manager.registerStorageVolumeCallback(app.mainExecutor, object : StorageManager.StorageVolumeCallback() {
-                override fun onStateChanged(volume: StorageVolume) = refresh()
+                override fun onStateChanged(volume: StorageVolume) = refreshAsync()
             })
             // Some OEM builds skip the callback for USB OTG; the media broadcasts cover them too.
             val filter = IntentFilter().apply {
                 listOf(Intent.ACTION_MEDIA_MOUNTED, Intent.ACTION_MEDIA_UNMOUNTED, Intent.ACTION_MEDIA_EJECT, Intent.ACTION_MEDIA_REMOVED, Intent.ACTION_MEDIA_BAD_REMOVAL).forEach(::addAction)
                 addDataScheme("file")
             }
-            androidx.core.content.ContextCompat.registerReceiver(app, object : BroadcastReceiver() { override fun onReceive(context: Context, intent: Intent) = refresh() }, filter,
+            androidx.core.content.ContextCompat.registerReceiver(app, object : BroadcastReceiver() { override fun onReceive(context: Context, intent: Intent) = refreshAsync() }, filter,
                 androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
         }
+    }
+
+    /** Requests a refresh without blocking the caller; coalesces bursts into one pending IO scan. */
+    fun refreshAsync() {
+        val scope = scope
+        if (scope == null) { refresh(); return }
+        refreshRequests.trySend(Unit)
     }
 
     /** Re-reads mounted volumes; free space is refreshed too, so call it after transfers or on resume. */

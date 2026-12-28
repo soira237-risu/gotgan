@@ -16,7 +16,7 @@ import java.io.File
 @androidx.annotation.Keep
 interface AppGraphOwner { val appGraph: AppGraph }
 
-class AppGraph(context: Context, val repository: StorageRepository = StorageRepository(context)) {
+class AppGraph(context: Context, val repository: StorageRepository = StorageRepository(context, backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO))) {
     val app = context.applicationContext as android.app.Application
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val dao = ExplorerDatabase.get(app).dao()

@@ -1,7 +1,9 @@
 package com.quickfiles.app.storage
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -286,7 +288,7 @@ data class VaultItem(val id: String, val name: String, val size: Long, val modif
  * data key. The data key exists in memory only while unlocked; [KeyGuard] wraps it at rest (Android Keystore in the app).
  * Opened files are decrypted into [openRoot], which is wiped whenever the vault locks.
  */
-class Vault(root: File, openRoot: File, private val guard: KeyGuard) {
+class Vault(root: File, openRoot: File, private val guard: KeyGuard, private val wipeScope: CoroutineScope? = null) {
     /** Wraps and unwraps the data key; the app's implementation requires the user's fingerprint or screen lock. */
     interface KeyGuard {
         fun wrap(key: ByteArray): ByteArray
@@ -305,7 +307,28 @@ class Vault(root: File, openRoot: File, private val guard: KeyGuard) {
     val isSetUp: Boolean get() = keyFile.isFile
     val isUnlocked: Boolean get() = key != null
 
-    init { openRoot.deleteRecursively() }
+    init {
+        val orphans = if (wipeScope != null) {
+            openRoot.parentFile?.listFiles().orEmpty().filter { it.isDirectory && it.name.startsWith("${openRoot.name}-wipe-") }
+        } else emptyList()
+        wipeOpenRoot()
+        if (wipeScope != null && orphans.isNotEmpty()) {
+            wipeScope.launch(Dispatchers.IO) { orphans.forEach { it.deleteRecursively() } }
+        }
+    }
+
+    /** Moves decrypted copies out of the way atomically and deletes them off the caller thread when [wipeScope] is set. */
+    private fun wipeOpenRoot() {
+        val scope = wipeScope
+        if (scope == null) { openRoot.deleteRecursively(); return }
+        if (!openRoot.exists()) return
+        val tombstone = File(openRoot.parentFile, "${openRoot.name}-wipe-${UUID.randomUUID()}")
+        if (openRoot.renameTo(tombstone)) {
+            scope.launch(Dispatchers.IO) { tombstone.deleteRecursively() }
+        } else {
+            openRoot.deleteRecursively()
+        }
+    }
 
     /** Creates the data key on first use, or unwraps the existing one; [guard] decides whether the user may. */
     suspend fun unlock() = withContext(Dispatchers.IO) {
@@ -322,7 +345,7 @@ class Vault(root: File, openRoot: File, private val guard: KeyGuard) {
     fun lock() {
         key = null
         state.value = null
-        openRoot.deleteRecursively()
+        wipeOpenRoot()
     }
 
     private fun requireKey(): SecretKey = key ?: throw StorageException(StorageError.ACCESS, "보관함이 잠겨 있습니다. 다시 열어 주세요.")
