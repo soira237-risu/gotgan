@@ -50,29 +50,74 @@ internal object M2tsLayout {
  */
 internal class M2tsReader(logicalStart: Long, private var remaining: Long, private val upstream: (ByteArray, Int, Int) -> Int) {
     private var payloadLeft = M2tsLayout.PAYLOAD - (logicalStart % M2tsLayout.PAYLOAD).toInt()
-    private val header = ByteArray(M2tsLayout.HEADER)
+    private var headerLeft = 0
+    private val raw = ByteArray(BUFFER_SIZE)
+    private var rawPos = 0
+    private var rawEnd = 0
+
+    /**
+     * Physical bytes still required from the current position to deliver [remaining] logical bytes.
+     * Returns [BUFFER_SIZE] when the logical length is unknown (negative).
+     */
+    private fun physicalRemaining(): Int {
+        val left = remaining
+        if (left < 0L) return BUFFER_SIZE
+        if (left == 0L) return 0
+        val firstPayload = minOf(left, payloadLeft.toLong())
+        var need = headerLeft.toLong() + firstPayload
+        val afterFirst = left - firstPayload
+        if (afterFirst > 0L) {
+            val full = afterFirst / M2tsLayout.PAYLOAD
+            val tail = afterFirst % M2tsLayout.PAYLOAD
+            need += full * M2tsLayout.PACKET + if (tail > 0L) M2tsLayout.HEADER + tail else 0L
+        }
+        need -= (rawEnd - rawPos).toLong()
+        return need.coerceIn(0L, BUFFER_SIZE.toLong()).toInt()
+    }
 
     /** [remaining] < 0 means the logical length is unknown. */
     fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (remaining == 0L) return END
-        if (payloadLeft == 0) {
-            var skipped = 0
-            while (skipped < M2tsLayout.HEADER) {
-                val n = upstream(header, skipped, M2tsLayout.HEADER - skipped)
+        var written = 0
+        while (written < length && remaining != 0L) {
+            if (rawPos == rawEnd) {
+                if (written > 0) return written
+                val cap = physicalRemaining()
+                if (cap <= 0) return END
+                val n = upstream(raw, 0, cap)
                 if (n < 0) return END
-                skipped += n
+                if (n == 0) return 0
+                rawPos = 0
+                rawEnd = n
             }
-            payloadLeft = M2tsLayout.PAYLOAD
+            if (headerLeft > 0) {
+                val skip = minOf(headerLeft, rawEnd - rawPos)
+                rawPos += skip
+                headerLeft -= skip
+                continue
+            }
+            val available = rawEnd - rawPos
+            var take = minOf(available, payloadLeft, length - written)
+            if (remaining > 0L) take = minOf(take.toLong(), remaining).toInt()
+            if (take > 0) {
+                System.arraycopy(raw, rawPos, buffer, offset + written, take)
+                rawPos += take
+                written += take
+                payloadLeft -= take
+                if (remaining > 0L) remaining -= take
+                if (payloadLeft == 0) {
+                    headerLeft = M2tsLayout.HEADER
+                    payloadLeft = M2tsLayout.PAYLOAD
+                }
+            }
         }
-        var wanted = minOf(length, payloadLeft)
-        if (remaining > 0) wanted = minOf(wanted.toLong(), remaining).toInt()
-        val n = upstream(buffer, offset, wanted)
-        if (n < 0) return END
-        payloadLeft -= n
-        if (remaining > 0) remaining -= n
-        return n
+        return if (written > 0) written else END
     }
 
-    companion object { const val END = -1 }
+    companion object {
+        const val END = -1
+        /** Multiple of [M2tsLayout.PACKET]: 341 * 192 = 65,472 bytes (~64 KiB). */
+        const val BUFFER_SIZE = 341 * M2tsLayout.PACKET
+    }
 }
