@@ -245,10 +245,50 @@ class ArchiveDocument private constructor(private val backend: Backend, val entr
         override fun close() = zip.close()
     }
 
-    private class SevenZBackend(private val file: SevenZFile, private val members: List<SevenZArchiveEntry>) : Backend {
-        override fun open(index: Int): InputStream = try { file.getInputStream(members[index]) }
-            catch (e: PasswordRequiredException) { throw StorageException(StorageError.UNSUPPORTED, "암호가 걸린 7z 파일은 지원하지 않습니다.", e) }
-        override fun close() = file.close()
+    private class SevenZBackend(private val file: SevenZFile, private val members: List<SevenZArchiveEntry>, private val ordinals: List<Int>) : Backend {
+        private var cursor = -1 // raw ordinal the SevenZFile cursor stands on
+        private var sequential = true
+        private var active: Any? = null
+
+        private fun unsupported(e: PasswordRequiredException): Nothing =
+            throw StorageException(StorageError.UNSUPPORTED, "암호가 걸린 7z 파일은 지원하지 않습니다.", e)
+
+        override fun open(index: Int): InputStream {
+            val target = ordinals[index]
+            if (sequential && target > cursor) {
+                // Keep the solid folder's decoder alive and walk forward one entry at a time.
+                try {
+                    while (cursor < target) {
+                        file.nextEntry ?: throw StorageException(StorageError.READ, "압축파일이 중간에 끝났습니다.")
+                        cursor++
+                    }
+                } catch (e: PasswordRequiredException) { unsupported(e) }
+                val token = Any()
+                active = token
+                return object : InputStream() {
+                    private fun live() = active === token
+                    override fun read(): Int {
+                        if (!live()) return -1
+                        val one = ByteArray(1)
+                        val n = read(one, 0, 1)
+                        return if (n < 0) -1 else one[0].toInt() and 0xff
+                    }
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (len == 0) return 0
+                        if (!live()) return -1
+                        return try { file.read(b, off, len) } catch (e: PasswordRequiredException) { unsupported(e) }
+                    }
+                    // Closing a member must not close the cursor shared by later members.
+                    override fun close() {}
+                }
+            }
+            // Backward seek or revisit: random access reads independently; later opens stay independent too.
+            sequential = false
+            active = null
+            return try { file.getInputStream(members[index]) }
+                catch (e: PasswordRequiredException) { unsupported(e) }
+        }
+        override fun close() { active = null; file.close() }
     }
 
     private class TarBackend(private val channel: SeekableByteChannel, private val compression: Compression?, private val ordinals: List<Int>) : Backend {
@@ -296,12 +336,20 @@ class ArchiveDocument private constructor(private val backend: Backend, val entr
                         val file = try { SevenZFile.builder().setSeekableByteChannel(channel).get() }
                             catch (e: PasswordRequiredException) { throw StorageException(StorageError.UNSUPPORTED, "암호가 걸린 7z 파일은 지원하지 않습니다.", e) }
                         try {
-                            val members = file.entries.filter { !it.isAntiItem }
-                            require(members.size <= ArchiveSafety.MAX_ENTRIES) { "압축파일 항목이 10만 개를 초과합니다." }
+                            val members = mutableListOf<SevenZArchiveEntry>()
+                            val ordinals = mutableListOf<Int>()
+                            var ordinal = -1
+                            for (entry in file.entries) {
+                                ordinal++
+                                if (entry.isAntiItem) continue
+                                require(members.size < ArchiveSafety.MAX_ENTRIES) { "압축파일 항목이 10만 개를 초과합니다." }
+                                members += entry
+                                ordinals += ordinal
+                            }
                             // SevenZFile checks each member's CRC itself while reading, so no CRC is passed on.
                             val items = members.map { ArchiveItem(it.name, it.isDirectory, if (it.isDirectory) -1 else it.size) }
                             ArchiveSafety.validate(items)
-                            ArchiveDocument(SevenZBackend(file, members), items, format)
+                            ArchiveDocument(SevenZBackend(file, members, ordinals), items, format)
                         } catch (e: Exception) { file.close(); throw e }
                     }
                     is ArchiveFormat.Tar -> {
