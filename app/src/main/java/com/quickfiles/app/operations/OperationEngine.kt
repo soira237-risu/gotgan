@@ -693,23 +693,17 @@ class OperationEngine(
                 dao.item(stageRecord.copy(phase = "STAGING"))
                 var count = 0; var inputBytes = 0L
                 val paths = HashSet<String>()
-                ZipArchiveOutputStream(object : java.io.FilterOutputStream(file.outputStream()) {
-                    override fun write(b: ByteArray, off: Int, len: Int) {
-                        if (file.length() + len > ArchiveSafety.MAX_OUTPUT || root.usableSpace < len + 16L * 1024 * 1024) throw StorageException(StorageError.NO_SPACE, "ZIP 임시 저장 공간이 부족하거나 20GiB를 초과했습니다.")
-                        out.write(b, off, len)
-                    }
-                    override fun write(b: Int) { out.write(b) }
-                }).use { zip ->
-                    suspend fun add(location: StorageLocation, name: String) {
+                val buffer = ByteArray(128 * 1024)
+                ZipArchiveOutputStream(GuardedZipOutputStream(file.outputStream(), { root.usableSpace })).use { zip ->
+                    suspend fun add(p: StorageProvider, location: StorageLocation, listed: FileEntry, name: String) {
                         coroutineContext.ensureActive()
                         require(++count <= ArchiveSafety.MAX_ENTRIES) { "ZIP 항목은 10만 개까지 지원합니다." }
                         require(paths.add(ArchiveSafety.path(name))) { "중복 파일 이름이 있습니다." }
-                        val p = provider(location.sourceId); val entry = p.stat(location)
+                        val entry = if (listed.accessError != null) p.stat(location) else listed
                         val record = ZipArchiveEntry(name + if (entry.isDirectory) "/" else "").apply { entry.modified?.let { time = it } }
                         zip.putArchiveEntry(record)
                         if (!entry.isDirectory) {
                             p.openRead(location, 0, entry.revision).use { handle ->
-                                val buffer = ByteArray(128 * 1024)
                                 while (true) {
                                     coroutineContext.ensureActive(); val n = handle.stream.read(buffer); if (n < 0) break
                                     inputBytes += n; require(inputBytes <= ArchiveSafety.MAX_OUTPUT) { "ZIP 작업 입력이 20GiB를 초과합니다." }; zip.write(buffer, 0, n)
@@ -719,9 +713,12 @@ class OperationEngine(
                         }
                         zip.closeArchiveEntry()
                         // Folder links inside a selected folder are not followed, so a link back up the tree cannot loop.
-                        if (entry.isDirectory) for (child in p.list(location).filterNot { isManagedName(it.name) || it.isLinkedDirectory }) add(child.location, "$name/${child.name}")
+                        if (entry.isDirectory) for (child in p.list(location).filterNot { isManagedName(it.name) || it.isLinkedDirectory }) add(p, child.location, child, "$name/${child.name}")
                     }
-                    for (source in sources) add(source, source.path.substringAfterLast('/'))
+                    for (source in sources) {
+                        val p = provider(source.sourceId)
+                        add(p, source, p.stat(source), source.path.substringAfterLast('/'))
+                    }
                     zip.finish()
                 }
                 dao.item(stageRecord.copy(phase = "VERIFIED"))
@@ -806,4 +803,46 @@ class OperationEngine(
         private fun stableId(task: String, value: String) = UUID.nameUUIDFromBytes("$task:$value".toByteArray()).toString()
         private fun ByteArray.toHex() = joinToString("") { "%02x".format(it) }
     }
+}
+
+/**
+ * Buffered ZIP output that keeps the 20 GiB cap and the 16 MiB free-space reserve without a syscall per write.
+ * A running byte count replaces file.length(), and [SpaceGuard] asks statfs about once per 8 MiB instead of per write.
+ */
+internal class GuardedZipOutputStream(
+    raw: java.io.OutputStream,
+    usableSpace: () -> Long,
+    private val maxOutput: Long = ArchiveSafety.MAX_OUTPUT,
+    private val reserve: Long = 16L * 1024 * 1024,
+) : java.io.OutputStream() {
+    private val out = java.io.BufferedOutputStream(raw, BUFFER_SIZE)
+    // The folder argument is unused because the guard asks through usableSpace; subtracting the reserve keeps the 16 MiB floor.
+    private val space = SpaceGuard(java.io.File(".")) { usableSpace() - reserve }
+    private var written = 0L
+
+    private fun guard(len: Int) {
+        if (len < 0) throw IndexOutOfBoundsException("length is negative: $len")
+        if (written + len > maxOutput) throw StorageException(StorageError.NO_SPACE, "ZIP 임시 저장 공간이 부족하거나 20GiB를 초과했습니다.")
+        try { space.take(len) } catch (e: StorageException) {
+            if (e.kind == StorageError.NO_SPACE) throw StorageException(StorageError.NO_SPACE, "ZIP 임시 저장 공간이 부족하거나 20GiB를 초과했습니다.")
+            throw e
+        }
+        written += len
+    }
+
+    override fun write(b: Int) {
+        guard(1)
+        out.write(b)
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (off < 0 || len < 0 || off > b.size - len) throw IndexOutOfBoundsException()
+        guard(len)
+        out.write(b, off, len)
+    }
+
+    override fun flush() = out.flush()
+    override fun close() { out.close() }
+
+    companion object { const val BUFFER_SIZE = 256 * 1024 }
 }
