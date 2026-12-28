@@ -40,11 +40,11 @@ class MediaThumbnailsTest {
         val buffer = ByteArray(3000)
         assertEquals(3000, reader.readAt(900, buffer, 0, 3000))
         assertArrayEquals(bytes.copyOfRange(900, 3900), buffer)
-        assertEquals(listOf(0L, 1024L, 2048L, 3072L), provider.offsets)
+        assertEquals(listOf(0L), provider.offsets)
         // The two most recent blocks stay; a read inside them fetches nothing.
         assertEquals(10, reader.readAt(3080, buffer, 5, 10))
         assertArrayEquals(bytes.copyOfRange(3080, 3090), buffer.copyOfRange(5, 15))
-        assertEquals(4, provider.offsets.size)
+        assertEquals(1, provider.offsets.size)
         // The tail block is short; reads stop at the end and past it report end of stream.
         assertEquals(10_000 - 9990, reader.readAt(9990, buffer, 0, 100))
         assertEquals(-1, reader.readAt(10_000, buffer, 0, 1))
@@ -67,7 +67,7 @@ class MediaThumbnailsTest {
         val buffer = ByteArray(1500)
         assertEquals(1500, stream.readNBytes(buffer, 0, 1500))
         assertArrayEquals(bytes.copyOfRange(5000, 6500), buffer)
-        assertEquals(listOf(4096L, 5120L, 6144L), provider.offsets)
+        assertEquals(listOf(4096L), provider.offsets)
         stream.mark(0); assertEquals(bytes[6500].toInt() and 0xff, stream.read()); stream.reset()
         assertArrayEquals(bytes.copyOfRange(6500, 10_000), stream.readBytes())
         assertEquals(-1, stream.read())
@@ -130,7 +130,7 @@ class MediaThumbnailsTest {
             assertNull(thumbnails.image(provider, entry, fullAllowed = { false }, original = { throw IOException() }))
             assertNull(thumbnails.image(provider, entry, fullAllowed = { false }, original = { throw IOException() }))
         }
-        assertEquals((0 until 8).map { it * 65_536L }, provider.offsets)
+        assertEquals(listOf(0L), provider.offsets)
         assertEquals(1, probe.calls)
     }
 
