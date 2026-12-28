@@ -2,20 +2,28 @@ package com.quickfiles.app.storage
 
 import android.content.Context
 import android.os.Environment
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
 
-class StorageRepository(context: Context, private val additionalProvider: (suspend (String) -> StorageProvider?)? = null) {
+class StorageRepository(context: Context, private val additionalProvider: (suspend (String) -> StorageProvider?)? = null, backgroundScope: CoroutineScope? = null) {
+    /** Keeps the two-argument trailing-lambda constructor (`StorageRepository(context) { provider }`) source-compatible. */
+    constructor(context: Context, additionalProvider: (suspend (String) -> StorageProvider?)?) : this(context, additionalProvider, null)
+
     val connections = ConnectionStore(context.applicationContext)
     val local = LocalStorageProvider(Environment.getExternalStorageDirectory()) { Environment.isExternalStorageManager() }
-    val volumes = RemovableVolumes(context)
+    val volumes = RemovableVolumes(context, backgroundScope)
     val inbox = Inbox(
         java.io.File(context.applicationContext.filesDir, "inbox"),
         authorityOwner = { context.applicationContext.packageManager.resolveContentProvider(it, 0)?.packageName },
         ownPackage = context.applicationContext.packageName,
     )
-    val offline = OfflineStore(java.io.File(context.applicationContext.filesDir, "offline"))
+    val offline = OfflineStore(java.io.File(context.applicationContext.filesDir, "offline"), loadImmediately = backgroundScope == null)
     /** Decrypted copies go to `vault-open`, which the file provider may share while the vault is unlocked. */
-    val vault = Vault(java.io.File(context.applicationContext.filesDir, "vault"), java.io.File(context.applicationContext.filesDir, "vault-open"), KeystoreGuard())
+    val vault = Vault(java.io.File(context.applicationContext.filesDir, "vault"), java.io.File(context.applicationContext.filesDir, "vault-open"), KeystoreGuard(), wipeScope = backgroundScope)
+
+    init {
+        if (backgroundScope != null) offline.loadAsync(backgroundScope)
+    }
     suspend fun provider(id: String): StorageProvider {
         additionalProvider?.invoke(id)?.let { return it }
         if (id == LOCAL_SOURCE) return local

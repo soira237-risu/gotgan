@@ -1,7 +1,10 @@
 package com.quickfiles.app.storage
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,17 +36,49 @@ data class KeptFile(val origin: StorageLocation, val revision: Revision, val fil
  * Kept copies live in `<root>/<id>/<name>` with `<root>/<id>/.origin` describing the server file, where `<id>`
  * is a hash of the server location. They are never evicted; the user removes them.
  */
-class OfflineStore(root: File) {
+class OfflineStore(root: File, loadImmediately: Boolean = true) {
     val root: File = root.canonicalFile
     val provider = OfflineProvider(this)
     private val state = MutableStateFlow<Map<String, KeptFile>>(emptyMap())
     /** Kept files by their server location key. */
     val kept: StateFlow<Map<String, KeptFile>> = state.asStateFlow()
+    private val loaded = CompletableDeferred<Unit>()
+    private val loadLock = Any()
+    @Volatile private var loadStarted = loadImmediately
 
-    init { reload() }
+    init { if (loadImmediately) reload() }
+
+    /** Starts the initial disk scan on [Dispatchers.IO] without blocking the caller; callers await it with [ensureLoaded]. */
+    fun loadAsync(scope: CoroutineScope) {
+        val start = synchronized(loadLock) {
+            if (loadStarted) false else { loadStarted = true; true }
+        }
+        if (!start) return
+        scope.launch(Dispatchers.IO) {
+            try { reload() } finally { loaded.complete(Unit) }
+        }
+    }
+
+    /** Waits for the first load, running it on [Dispatchers.IO] if nobody started it yet. */
+    suspend fun ensureLoaded() {
+        if (loaded.isCompleted) return
+        val start = synchronized(loadLock) {
+            if (!loadStarted) { loadStarted = true; true } else false
+        }
+        if (start) {
+            try { withContext(Dispatchers.IO) { reload() } } finally { loaded.complete(Unit) }
+        } else {
+            loaded.await()
+        }
+    }
 
     fun reload() {
-        state.value = root.listFiles().orEmpty().filter { it.isDirectory && it.name.matches(ID) }.mapNotNull(::read).associateBy { it.origin.key }
+        synchronized(loadLock) { loadStarted = true }
+        try {
+            state.value = root.listFiles().orEmpty().filter { it.isDirectory && it.name.matches(ID) }.mapNotNull(::read).associateBy { it.origin.key }
+        } finally {
+            loaded.complete(Unit)
+        }
     }
 
     /** The kept copy of a server file, if there is one. */
@@ -54,6 +89,7 @@ class OfflineStore(root: File) {
      * The server version is checked again at the end so a file changed mid-download is not kept half old, half new.
      */
     suspend fun keep(provider: StorageProvider, entry: FileEntry, progress: (Long, Long?) -> Unit = { _, _ -> }): KeptFile = withContext(Dispatchers.IO) {
+        ensureLoaded()
         require(!entry.isDirectory)
         require(!isDeviceSource(entry.location.sourceId)) { "이미 휴대폰에 있는 파일입니다." }
         val current = provider.stat(entry.location)
@@ -88,6 +124,7 @@ class OfflineStore(root: File) {
 
     /** Forgets kept copies by server location; the server files are untouched. */
     suspend fun remove(origins: Collection<StorageLocation>) = withContext(Dispatchers.IO) {
+        ensureLoaded()
         origins.forEach { File(root, id(it)).deleteRecursively() }
         state.value = state.value - origins.map { it.key }.toSet()
     }
@@ -120,7 +157,8 @@ class OfflineStore(root: File) {
 class OfflineProvider(private val store: OfflineStore) : FileBackedProvider {
     override val capabilities = StorageCapabilities(writable = false, rangedRead = true)
 
-    private fun kept(location: StorageLocation): KeptFile {
+    private suspend fun kept(location: StorageLocation): KeptFile {
+        store.ensureLoaded()
         require(location.sourceId == OFFLINE_SOURCE)
         val kept = store.byLocation(location)
         if (kept == null || kept.location != location || !kept.file.isFile) throw StorageException(StorageError.NOT_FOUND, "기기에 보관한 파일을 찾을 수 없습니다.")
@@ -129,10 +167,12 @@ class OfflineProvider(private val store: OfflineStore) : FileBackedProvider {
     private fun entry(kept: KeptFile) = FileEntry(kept.location, kept.file.name, false, kept.file.length(), kept.file.lastModified())
 
     override suspend fun list(location: StorageLocation): List<FileEntry> = withContext(Dispatchers.IO) {
+        store.ensureLoaded()
         if (location.path.isNotEmpty()) throw StorageException(StorageError.NOT_FOUND, "기기에 보관한 파일을 찾을 수 없습니다.")
         store.kept.value.values.filter { it.file.isFile }.sortedByDescending { it.saved }.map(::entry)
     }
     override suspend fun stat(location: StorageLocation): FileEntry = withContext(Dispatchers.IO) {
+        store.ensureLoaded()
         if (location.path.isEmpty()) FileEntry(location, "기기에 보관한 파일", true) else entry(kept(location))
     }
     override suspend fun fileForRead(location: StorageLocation): File = withContext(Dispatchers.IO) { kept(location).file }
