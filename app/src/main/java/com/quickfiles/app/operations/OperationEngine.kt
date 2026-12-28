@@ -783,12 +783,24 @@ class OperationEngine(
         }
         suspend fun uniqueName(provider: StorageProvider, requested: StorageLocation): StorageLocation {
             val name = requested.path.substringAfterLast('/')
-            val entry = provider.stat(requested)
+            val parent = requested.parent()!!
+            // One listing replaces the initial stat and up to 10,000 sequential probe lookups on remote storage.
+            // A write-only parent that cannot be listed falls back to the old stat/find probe loop.
+            val siblings: List<FileEntry>? = try { provider.list(parent) } catch (e: StorageException) {
+                if (e.kind == StorageError.ACCESS) null else throw e
+            }
+            val entry = siblings?.firstOrNull { it.location == requested && it.accessError == null } ?: provider.stat(requested)
             val stem = if (!entry.isDirectory && name.contains('.')) name.substringBeforeLast('.') else name
             val extension = if (!entry.isDirectory && name.contains('.')) "." + name.substringAfterLast('.') else ""
+            val taken = siblings?.mapTo(HashSet()) { it.name.lowercase(java.util.Locale.ROOT) }
             for (i in 1..10000) {
-                val location = requested.parent()!!.child("$stem ($i)$extension")
-                if (provider.find(location) == null) return location
+                val candidate = "$stem ($i)$extension"
+                if (taken != null) {
+                    if (candidate.lowercase(java.util.Locale.ROOT) !in taken) return parent.child(candidate)
+                } else {
+                    val location = parent.child(candidate)
+                    if (provider.find(location) == null) return location
+                }
             }
             throw StorageException(StorageError.CONFLICT, "사용 가능한 이름을 찾지 못했습니다.")
         }
