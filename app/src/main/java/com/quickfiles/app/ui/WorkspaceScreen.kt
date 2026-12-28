@@ -333,9 +333,9 @@ internal fun FileActions(state: ExplorerState, model: ExplorerViewModel, command
         name = TextFieldValue(suggested, nameSelection(suggested, command == "이름 변경" && target?.isDirectory == true))
         onConsumed()
     } }
-    val selection = model.selection()
     if (action == "일괄 이름 변경") { BatchRenameDialog(model) { action = null }; return }
     action?.let { title ->
+        val selection = remember(state.selected, state.entries, state.searchResults) { model.selection() }
         val naming = title !in CONFIRM_ONLY
         val renaming = selection.singleOrNull()?.takeIf { title == "이름 변경" }
         val finalName = if (title == "ZIP 만들기" && !name.text.endsWith(".zip", true)) "${name.text}.zip" else name.text
