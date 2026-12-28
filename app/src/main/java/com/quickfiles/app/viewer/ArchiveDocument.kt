@@ -99,26 +99,74 @@ object ArchiveSafety {
  * visiting them in archive order (as extraction does) decompresses the archive once.
  */
 class ArchiveDocument private constructor(private val backend: Backend, val entries: List<ArchiveItem>, val format: ArchiveFormat) : Closeable {
+    // First occurrence wins, matching entries.indexOf(entry) exactly.
+    private val entryIndex: Map<ArchiveItem, Int> = HashMap<ArchiveItem, Int>(entries.size * 2).also { map ->
+        entries.forEachIndexed { index, entry -> if (entry !in map) map[entry] = index }
+    }
+
     fun open(entry: ArchiveItem): InputStream {
-        val index = entries.indexOf(entry)
+        val index = entryIndex[entry] ?: -1
         require(index >= 0 && !entry.isDirectory)
         return backend.open(index)
     }
+
+    /**
+     * Recent previews stay in a small LRU cache so paging back, re-opening a page or scrubbing repeatedly
+     * does not decompress the same member again (tar streams and solid 7z blocks must restart).
+     * Successful previews always read the whole member, so cached bytes can satisfy any limit they fit in;
+     * a member that exceeded a smaller limit is never cached. Entries larger than the per-entry cap are skipped.
+     */
+    private val previewCache = object : LinkedHashMap<Int, ByteArray>(16, 0.75f, true) {}
+    private var previewCacheBytes = 0L
+    private var closed = false
+
     /**
      * Previews run one at a time. Paging quickly cancels a preview while its blocking read is still running;
      * tar shares one cursor and 7z is not thread-safe, so the next preview waits for that read to stop.
      */
     private val reading = Mutex()
     suspend fun preview(entry: ArchiveItem, maximum: Int): ByteArray = reading.withLock {
+        val index = entryIndex[entry] ?: -1
+        require(index >= 0 && !entry.isDirectory)
+        synchronized(previewCache) {
+            if (!closed) {
+                val cached = previewCache[index]
+                if (cached != null && cached.size <= maximum) return@withLock cached
+            }
+        }
         withContext(Dispatchers.IO) {
-            open(entry).use { stream ->
+            backend.open(index).use { stream ->
                 val bytes = stream.readAtMost(maximum + 1)
                 if (bytes.size > maximum) throw StorageException(StorageError.TOO_LARGE, "압축파일 미리보기 제한을 초과했습니다.")
+                if (bytes.size <= PREVIEW_CACHE_MAX_ENTRY_BYTES) synchronized(previewCache) {
+                    if (!closed) {
+                        previewCache.remove(index)?.let { previewCacheBytes -= it.size }
+                        previewCache[index] = bytes
+                        previewCacheBytes += bytes.size
+                        val iterator = previewCache.entries.iterator()
+                        while ((previewCache.size > PREVIEW_CACHE_MAX_ENTRIES || previewCacheBytes > PREVIEW_CACHE_MAX_BYTES) && iterator.hasNext()) {
+                            val eldest = iterator.next()
+                            iterator.remove()
+                            previewCacheBytes -= eldest.value.size
+                        }
+                    }
+                }
                 bytes
             }
         }
     }
-    override fun close() = backend.close()
+
+    internal val cachedPreviewBytes: Long get() = synchronized(previewCache) { previewCacheBytes }
+    internal val cachedPreviewEntries: Int get() = synchronized(previewCache) { previewCache.size }
+
+    override fun close() {
+        synchronized(previewCache) {
+            closed = true
+            previewCache.clear()
+            previewCacheBytes = 0
+        }
+        backend.close()
+    }
 
     private interface Backend : Closeable { fun open(index: Int): InputStream }
 
@@ -157,6 +205,10 @@ class ArchiveDocument private constructor(private val backend: Backend, val entr
     }
 
     companion object {
+        internal const val PREVIEW_CACHE_MAX_ENTRIES = 32
+        internal const val PREVIEW_CACHE_MAX_BYTES = 24L * 1024 * 1024
+        internal const val PREVIEW_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024
+
         /** Opens [channel] as [format]; the document owns the channel and closes it. */
         suspend fun open(channel: SeekableByteChannel, format: ArchiveFormat = ArchiveFormat.Zip): ArchiveDocument = withContext(Dispatchers.IO) {
             try {
