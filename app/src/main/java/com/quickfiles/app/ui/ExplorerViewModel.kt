@@ -943,6 +943,8 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     }
     /** Server files kept on the phone, by server location key. */
     val kept = graph.repository.offline.kept
+    /** Total bytes the kept copies take, cached so the home row never stats every file. */
+    val offlineBytes = graph.repository.offline.usedBytesFlow
     /** The server location a file stands for: itself, or the original of a kept copy. */
     fun origin(entry: FileEntry): StorageLocation? = if (entry.location.sourceId == OFFLINE_SOURCE) graph.repository.offline.byLocation(entry.location)?.origin
         else entry.location.takeUnless { isDeviceSource(it.sourceId) }
@@ -959,16 +961,13 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         mutableState.update { it.copy(handoff = Handoff(label, total = total, title = "기기에 보관")) }
         handing = viewModelScope.launch {
             try {
-                var done = 0L; var lastProgress = 0L
-                for (entry in files) {
-                    val kept = graph.repository.offline.keep(provider(entry.location.sourceId), entry) { bytes, _ ->
-                        val now = System.nanoTime()
-                        if (now - lastProgress >= 100_000_000) {
-                            lastProgress = now
-                            mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = done + bytes)) else it }
-                        }
+                var lastProgress = 0L
+                graph.repository.offline.keepAll(files, providerFor = { location -> provider(location.sourceId) }) { bytes, _ ->
+                    val now = System.nanoTime()
+                    if (now - lastProgress >= 100_000_000) {
+                        lastProgress = now
+                        mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = bytes)) else it }
                     }
-                    done += kept.file.length()
                 }
                 clearSelection()
                 inform(if (files.size == 1) "‘${files.single().name}’을 기기에 보관했습니다. 연결 없이도 열 수 있습니다." else "${files.size}개 파일을 기기에 보관했습니다.")
