@@ -13,9 +13,10 @@ object FileFormats {
     val audio = setOf("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "m4b", "oga", "amr",
         "ac3", "ec3", "eac3", "mka", "weba", "mp2", "mpa", "awb")
     fun extension(name: String) = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    private val subtitleExtensions = setOf("srt", "vtt")
     fun isImage(name: String) = extension(name) in images
     fun isRawImage(name: String) = extension(name) in rawImages
     fun isText(name: String) = extension(name) in texts
     fun isEditableText(name: String) = extension(name) == "txt"
-    fun isSubtitle(name: String) = extension(name) in setOf("srt", "vtt")
+    fun isSubtitle(name: String) = extension(name) in subtitleExtensions
 }

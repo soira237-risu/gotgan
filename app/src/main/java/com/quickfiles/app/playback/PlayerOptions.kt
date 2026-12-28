@@ -2,7 +2,17 @@ package com.quickfiles.app.playback
 
 import androidx.media3.common.*
 import com.quickfiles.app.storage.FileEntry
+import com.quickfiles.app.storage.FileFormats
+import com.quickfiles.app.storage.StorageLocation
 import kotlinx.coroutines.flow.MutableStateFlow
+
+/** Playlist entries for an opened media file: same-kind siblings, or just the opened item. */
+internal fun playlistFor(entry: FileEntry, siblings: List<FileEntry>): List<FileEntry> =
+    siblings.filter { if (entry.isVideo) it.isVideo else it.isAudio }.ifEmpty { listOf(entry) }
+
+/** Subtitle files among folder siblings, indexed once by their parent folder. */
+internal fun subtitleFoldersByParent(siblings: List<FileEntry>): Map<StorageLocation?, List<FileEntry>> =
+    siblings.filter { !it.isDirectory && FileFormats.isSubtitle(it.name) }.groupBy { it.location.parent() }
 
 internal fun seekTarget(position: Long, delta: Long, duration: Long): Long =
     (position + delta).coerceIn(0L, duration.coerceAtLeast(0L))
