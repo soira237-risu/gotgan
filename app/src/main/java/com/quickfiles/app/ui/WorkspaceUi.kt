@@ -149,7 +149,7 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                     }) { shown ->
                         when (shown) {
                             DockMode.SELECTING -> {
-                                val selection = active.selection()
+                                val selection = remember(active, state.selected, state.entries, state.searchResults) { active.selection() }
                                 val canModify = state.writable && selection.all { it.accessError == null && (isLocalSource(it.location.sourceId) || it.revision.strongEtag != null) }
                                 GlassSurface(Modifier.fillMaxWidth().testTag("selection-bar")) {
                                     Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 5.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -277,7 +277,7 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
 /** Shown while another app waits for Gotgan to pick a file: what to do, a send button for multi-select, and cancel. */
 @Composable
 private fun PickerBar(request: PickRequest, model: ExplorerViewModel, state: ExplorerState) {
-    val chosen = model.selection().filter { !it.isDirectory }
+    val chosen = remember(state.selected, state.entries, state.searchResults) { model.selection().filter { !it.isDirectory } }
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).glass(LocalGlass.current, behind = Modifier.backdropBlur()).padding(start = 18.dp, end = 6.dp).testTag("picker-bar"),
         verticalAlignment = Alignment.CenterVertically) {
         Text(if (request.multiple) "보낼 ${request.label}을 누르거나 길게 눌러 여러 개 선택하세요" else "보낼 ${request.label}을 눌러 주세요",

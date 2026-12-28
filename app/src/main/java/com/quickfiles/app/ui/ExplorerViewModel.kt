@@ -116,6 +116,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     private val cache = PreviewCache(File(application.cacheDir, "previews"))
     private val mutableState = MutableStateFlow(ExplorerState())
     val state = mutableState.asStateFlow()
+    private var selectionResolver: SelectionResolver? = null
     private val folders = LinkedHashMap<String, FolderSnapshot>()
     private var browsing: Job? = null
     private var viewing: Job? = null
@@ -669,12 +670,21 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         mutableState.update { current ->
             if (current.location != origin.location || current.viewportEpoch != origin.viewportEpoch ||
                 current.query != origin.query || current.kind != origin.kind || current.date != origin.date || current.size != origin.size || current.preview != null) current
-            else current.copy(selected = if (selecting) current.selected + ids else current.selected - ids)
+            else if (selecting) if (current.selected.containsAll(ids)) current else current.copy(selected = current.selected + ids)
+            else if (ids.none { it in current.selected }) current else current.copy(selected = current.selected - ids)
         }
     }
-    fun selectAll() { mutableState.update { it.copy(selected = visibleEntries().map { e -> e.id }.toSet()) } }
-    fun clearSelection() { mutableState.update { it.copy(selected = emptySet()) } }
-    fun selection() = (state.value.searchResults ?: state.value.entries).filter { it.id in state.value.selected }
+    fun selectAll() {
+        val ids = visibleEntries().mapTo(HashSet()) { e -> e.id }
+        mutableState.update { if (it.selected == ids) it else it.copy(selected = ids) }
+    }
+    fun clearSelection() { mutableState.update { if (it.selected.isEmpty()) it else it.copy(selected = emptySet()) } }
+    fun selection(): List<FileEntry> {
+        val current = state.value
+        val entries = current.searchResults ?: current.entries
+        val resolver = selectionResolver ?: SelectionResolver().also { selectionResolver = it }
+        return resolver.resolve(entries, current.selected)
+    }
     /** Folder position from before the search; a changed query or type starts results at the top, clearing the query returns here. */
     private var searchReturn: ViewportAnchor? = null
     fun query(value: String) {
