@@ -610,7 +610,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                     edit.existing?.let { previous ->
                         val pending = graph.dao.tasks().first().any { it.state !in listOf("COMPLETE", "CANCELLED") && it.payload.contains(previous.id) }
                         if (pending) throw StorageException(StorageError.BUSY, "이 연결의 파일 작업을 완료하거나 취소한 뒤 수정해 주세요.")
-                        if ((previous.url != edit.url || previous.username != edit.username) && graph.dao.trashItems().first().any { it.source == previous.id && it.state != "RESTORED" }) throw StorageException(StorageError.BUSY, "이 연결의 휴지통 항목을 복원하거나 비운 뒤 주소·계정을 변경해 주세요. 새 연결을 추가할 수도 있습니다.")
+                        if ((previous.url != edit.url || previous.username != edit.username) && graph.dao.hasActiveTrashForSource(previous.id)) throw StorageException(StorageError.BUSY, "이 연결의 휴지통 항목을 복원하거나 비운 뒤 주소·계정을 변경해 주세요. 새 연결을 추가할 수도 있습니다.")
                     }
                     // An SFTP server whose key the user has not accepted asks for that first, so saving never skips it.
                     val address = validatedAddress(edit.url)
@@ -647,7 +647,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     fun removeConnection(profile: ConnectionProfile) {
         viewModelScope.launch {
             try {
-                if (graph.dao.tasks().first().any { it.state !in listOf("COMPLETE", "CANCELLED") && it.payload.contains(profile.id) } || graph.dao.trashItems().first().any { it.source == profile.id && it.state != "RESTORED" }) throw StorageException(StorageError.BUSY, "진행 중 작업과 휴지통을 먼저 정리해 주세요.")
+                if (graph.dao.tasks().first().any { it.state !in listOf("COMPLETE", "CANCELLED") && it.payload.contains(profile.id) } || graph.dao.hasActiveTrashForSource(profile.id)) throw StorageException(StorageError.BUSY, "진행 중 작업과 휴지통을 먼저 정리해 주세요.")
                 cache.clearSource(profile.id)
                 graph.cache.clearSource(profile.id)
                 store.remove(profile.id)

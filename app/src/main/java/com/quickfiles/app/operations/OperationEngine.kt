@@ -515,9 +515,9 @@ class OperationEngine(
         return record
     }
 
-    private suspend fun journalledTrashInside(location: StorageLocation): Boolean = dao.trashItems().first().any {
-        it.state != "RESTORED" && it.source == location.sourceId && it.directory.startsWith(location.path + "/")
-    }
+    private suspend fun journalledTrashInside(location: StorageLocation): Boolean =
+        // "dir/".."dir0" is exactly the same set as directory.startsWith("$location.path/"), including an empty path.
+        dao.hasActiveTrashUnder(location.sourceId, location.path + "/", location.path + "0")
 
     private suspend fun verifyCopiedTree(task: String, source: StorageLocation, destination: StorageLocation, staged: List<TaskItem>) =
         verifyCopiedTree(task, source, destination, staged.associateBy { it.id }, staged.groupingBy { decodeLocation(it.source).parent() }.eachCount())
