@@ -9,11 +9,35 @@ import java.util.Locale
 
 const val LOCAL_SOURCE = "phone"
 
+/** Validates a canonical '/' separated path without splitting it or allocating strings. */
+internal fun isValidStoragePath(path: String): Boolean {
+    if (path.isEmpty()) return true
+    val length = path.length
+    if (path[0] == '/' || path[length - 1] == '/') return false
+    var segmentStart = 0
+    var i = 0
+    while (i < length) {
+        val c = path[i]
+        if (c == '/') {
+            val segmentLength = i - segmentStart
+            if (segmentLength == 0) return false
+            if (segmentLength == 1 && path[segmentStart] == '.') return false
+            if (segmentLength == 2 && path[segmentStart] == '.' && path[segmentStart + 1] == '.') return false
+            segmentStart = i + 1
+        } else if (c == '\u0000' || c == '\\') {
+            return false
+        }
+        i++
+    }
+    val segmentLength = length - segmentStart
+    if (segmentLength == 1 && path[segmentStart] == '.') return false
+    if (segmentLength == 2 && path[segmentStart] == '.' && path[segmentStart + 1] == '.') return false
+    return true
+}
+
 data class StorageLocation(val sourceId: String, val path: String = "") {
     init {
-        require(path.isEmpty() || path.split('/').all {
-            it.isNotEmpty() && it != "." && it != ".." && !it.contains('\u0000') && !it.contains('\\')
-        }) { "유효하지 않은 경로입니다." }
+        require(isValidStoragePath(path)) { "유효하지 않은 경로입니다." }
     }
     fun child(name: String) = StorageLocation(sourceId, if (path.isEmpty()) name else "$path/$name")
     fun parent() = if (path.isEmpty()) null else copy(path = path.substringBeforeLast('/', ""))
