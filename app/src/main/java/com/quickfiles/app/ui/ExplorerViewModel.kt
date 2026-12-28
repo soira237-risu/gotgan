@@ -732,26 +732,29 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         mutableState.update { it.copy(searching = true, searchResults = emptyList()) }
         searching = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val source = provider(root.sourceId); val queue = ArrayDeque<StorageLocation>(); queue.add(root)
-                val found = mutableListOf<FileEntry>()
-                // Results are sorted and shown at most every SEARCH_PUBLISH_MS and once at the end, not after every folder:
-                // each publish sorts everything found so far and recomposes the list.
-                var published = 0; var lastPublish = 0L
-                while (queue.isNotEmpty()) {
-                    ensureActive()
-                    val entries = source.list(queue.removeFirst()).filterNot { OperationEngine.isManagedName(it.name) }
-                    for (entry in entries) {
-                        if (entry.name.contains(term, true) && (term.isNotBlank() || filters.matches(entry))) found += entry
-                        if (entry.isDirectory && !entry.isLink && (settings.value.showHidden || !entry.name.startsWith('.'))) queue.add(entry.location)
-                    }
-                    ensureActive()
-                    val now = System.nanoTime()
-                    if (found.size != published && (queue.isEmpty() || now - lastPublish >= SEARCH_PUBLISH_MS * 1_000_000)) {
-                        published = found.size; lastPublish = now
-                        val snapshot = found.toList()
-                        if (generation == searchGeneration) mutableState.update { it.copy(searchResults = sortedEntries(snapshot, SortSpec(it.sort, it.direction))) }
+                val source = provider(root.sourceId)
+                val showHidden = settings.value.showHidden
+                val startedAt = System.currentTimeMillis()
+                val spec = SortSpec(state.value.sort, state.value.direction)
+                var published = 0
+                suspend fun publish(snapshot: List<FileEntry>) {
+                    if (snapshot.size == published) return
+                    // Sort off the state-update path so a concurrent UI update never re-runs the whole sort.
+                    val sorted = withContext(Dispatchers.Default) { sortedEntries(snapshot, spec) }
+                    published = snapshot.size
+                    if (generation == searchGeneration) mutableState.update { current ->
+                        current.copy(searchResults = if (current.sort == spec.order && current.direction == spec.direction) sorted
+                            else sortedEntries(snapshot, SortSpec(current.sort, current.direction)))
                     }
                 }
+                val result = RecursiveSearch.search(
+                    provider = source,
+                    root = root,
+                    showHidden = showHidden,
+                    matches = { entry -> entry.name.contains(term, true) && (term.isNotBlank() || filters.matches(entry, startedAt)) },
+                    publishIntervalNs = SEARCH_PUBLISH_MS * 1_000_000,
+                ) { snapshot -> publish(snapshot) }
+                publish(result)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { if (generation == searchGeneration) notice("일부 폴더를 검색하지 못했습니다. ${readableError(e)}") }
             finally { if (generation == searchGeneration) mutableState.update { it.copy(searching = false) } }
