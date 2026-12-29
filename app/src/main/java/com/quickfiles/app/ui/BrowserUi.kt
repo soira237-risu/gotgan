@@ -16,6 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -48,9 +49,13 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.interaction.FocusInteraction
+import androidx.compose.foundation.interaction.HoverInteraction
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import com.quickfiles.app.ui.theme.LocalGlass
 import com.quickfiles.app.ui.theme.glass
+import com.quickfiles.app.ui.theme.glassHalf
 import kotlin.math.roundToInt
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
@@ -58,6 +63,7 @@ import com.quickfiles.app.R
 import com.quickfiles.app.data.*
 import com.quickfiles.app.storage.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
@@ -358,6 +364,25 @@ internal fun viewSegmentWidth(pressed: Boolean, otherPressed: Boolean): androidx
     else -> 50.dp
 }
 
+/** True while [source] is pressed, focused or hovered, and until the ripple has faded after that. */
+@Composable
+private fun rememberIndicating(source: androidx.compose.foundation.interaction.InteractionSource): State<Boolean> = produceState(false, source) {
+    val active = mutableSetOf<Any>()
+    source.interactions.collectLatest {
+        when (it) {
+            is PressInteraction.Press -> active += it
+            is PressInteraction.Release -> active -= it.press
+            is PressInteraction.Cancel -> active -= it.press
+            is FocusInteraction.Focus -> active += it
+            is FocusInteraction.Unfocus -> active -= it.focus
+            is HoverInteraction.Enter -> active += it
+            is HoverInteraction.Exit -> active -= it.enter
+        }
+        if (active.isEmpty()) delay(500)
+        value = active.isNotEmpty()
+    }
+}
+
 @Composable
 internal fun ViewControls(model: ExplorerViewModel, availableWidth: Float, state: ExplorerState? = null) {
     val settings by model.settings.collectAsStateWithLifecycle()
@@ -399,7 +424,9 @@ internal fun ViewControls(model: ExplorerViewModel, availableWidth: Float, state
                 val corner = inner.coerceIn(0.dp, VIEW_OUTER_CORNER)
                 val shape = if (index == 0) androidx.compose.foundation.shape.RoundedCornerShape(VIEW_OUTER_CORNER, corner, corner, VIEW_OUTER_CORNER)
                     else androidx.compose.foundation.shape.RoundedCornerShape(corner, VIEW_OUTER_CORNER, VIEW_OUTER_CORNER, corner)
-                Box(Modifier.fillMaxHeight().width(width).glass(glass, shape).background(fill, shape).clip(shape)
+                val rippling by rememberIndicating(viewPresses[index])
+                Box(Modifier.fillMaxHeight().width(width).shadow(8.dp, shape, clip = false, ambientColor = glass.shadow, spotColor = glass.shadow)
+                    .glassHalf(glass, VIEW_OUTER_CORNER, corner, index == 0, fill).graphicsLayer { clip = rippling; this.shape = shape }
                     .selectable(on, viewPresses[index], ripple(), role = androidx.compose.ui.semantics.Role.RadioButton) { chooseGrid(grid) }
                     .semantics { contentDescription = info.second }.testTag(if (grid) "view-grid" else "view-list"), contentAlignment = Alignment.Center) {
                     Icon(if (grid && !on) Symbols.GridView else info.first, null, Modifier.size(20.dp),

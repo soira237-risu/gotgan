@@ -4,6 +4,7 @@ import com.quickfiles.app.ui.icons.Symbols
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.BitmapFactory
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateDpAsState
@@ -45,6 +46,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -66,15 +68,17 @@ import com.quickfiles.app.ui.theme.backdropBlur
 import com.quickfiles.app.ui.theme.backdropSource
 import com.quickfiles.app.ui.theme.glass
 import com.quickfiles.app.ui.theme.rememberBackdrop
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 
 /** A fully pulled image shrinks to 78% before it is let go. */
@@ -724,9 +728,25 @@ private fun InteractiveFilmstrip(
     }
 }
 
+/**
+ * The photo's own pixel size, read from its header. The viewer decodes only as many pixels as the screen needs, so the
+ * size it draws, [shown], gives just the upright direction: headers of rotated camera photos list the sides swapped.
+ * Null when the file has no pixel size to read, such as SVG.
+ */
+internal fun sourcePixels(file: File, shown: Size): IntSize? {
+    val header = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.path, header)
+    if (header.outWidth <= 0 || header.outHeight <= 0) return null
+    val swapped = (header.outWidth > header.outHeight && shown.width < shown.height) || (header.outWidth < header.outHeight && shown.width > shown.height)
+    return if (swapped) IntSize(header.outHeight, header.outWidth) else IntSize(header.outWidth, header.outHeight)
+}
+
 @Composable
-private fun ImageInfoDialog(entry: FileEntry, dimensions: Size, model: ExplorerViewModel, onDismiss: () -> Unit) {
+private fun ImageInfoDialog(entry: FileEntry, file: File?, shown: Size, model: ExplorerViewModel, onDismiss: () -> Unit) {
     val path = remember(entry.id) { model.pathText(entry) }
+    val pixels by produceState<IntSize?>(null, file, shown) {
+        value = if (file == null || shown == Size.Zero) null else withContext(Dispatchers.IO) { sourcePixels(file, shown) }
+    }
     val dateText = remember(entry.modified) { entry.modified?.let { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(it)) } }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -734,9 +754,7 @@ private fun ImageInfoDialog(entry: FileEntry, dimensions: Size, model: ExplorerV
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(entry.name, style = MaterialTheme.typography.titleSmall)
-                if (dimensions.width > 0f && dimensions.height > 0f) {
-                    Text("해상도 · ${dimensions.width.roundToInt()} × ${dimensions.height.roundToInt()} px", style = MaterialTheme.typography.bodyMedium)
-                }
+                pixels?.let { Text("해상도 · ${it.width} × ${it.height} px", style = MaterialTheme.typography.bodyMedium) }
                 entry.size?.let { Text("크기 · ${formatBytes(it)}", style = MaterialTheme.typography.bodyMedium) }
                 dateText?.let { Text("수정일 · $it", style = MaterialTheme.typography.bodyMedium) }
                 Text("위치 · $path", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -917,6 +935,9 @@ internal fun ImagePreviewScreen(preview: PreviewState, model: ExplorerViewModel,
                 }
             }
         }
-        if (showInfo) ImageInfoDialog(activeEntry, pageDimensions[activeEntry.id] ?: Size.Zero, model) { showInfo = false }
+        if (showInfo) {
+            val file = model.localImageFile(activeEntry) ?: galleryAssets[activeEntry.id] ?: preview.asset.takeIf { preview.entry.id == activeEntry.id }
+            ImageInfoDialog(activeEntry, file, pageDimensions[activeEntry.id] ?: Size.Zero, model) { showInfo = false }
+        }
     }
 }

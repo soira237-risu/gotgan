@@ -27,6 +27,14 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.unit.LayoutDirection
+import kotlin.math.floor
 
 /** Thin: buttons over photos. Regular: dock, header buttons, mini player. Thick: sheets and popovers. */
 enum class GlassLevel { THIN, REGULAR, THICK }
@@ -77,6 +85,38 @@ fun Modifier.glass(colors: GlassColors, shape: Shape = CircleShape, level: Glass
                 drawOutline(outline, colors.hairline, style = hairline)
             }
         }
+
+/**
+ * [glass] for one half of a connected pair, whose [inner] corners differ from its [outer] ones, over an accent [fill].
+ * Clipping to unequal corners is a general path for the renderer and made the first frame of a folder about 40% slower
+ * (software GPU, 2026-12-29), so this never clips: each side is an evenly rounded rectangle cut straight down the middle,
+ * where both have the same straight edges, and the edge lines are inset. Callers clip only while a ripple shows.
+ */
+fun Modifier.glassHalf(colors: GlassColors, outer: Dp, inner: Dp, first: Boolean, fill: Color, level: GlassLevel = GlassLevel.REGULAR): Modifier =
+    drawWithCache {
+        val middle = floor(size.width / 2)
+        val leftOuter = first == (layoutDirection == LayoutDirection.Ltr)
+        val edge = Brush.verticalGradient(listOf(colors.highlight, colors.lowlight))
+        val highlight = Stroke(1.dp.toPx())
+        val hairline = Stroke(.5.dp.toPx())
+        fun DrawScope.shape(brush: Brush, stroke: Stroke?) {
+            val inset = (stroke?.width ?: 0f) / 2
+            for (left in listOf(true, false)) {
+                val radius = (if (left == leftOuter) outer else inner).toPx().coerceAtMost(size.minDimension / 2) - inset
+                clipRect(left = if (left) 0f else middle, right = if (left) middle else size.width) {
+                    drawRoundRect(brush, Offset(inset, inset), Size(size.width - 2 * inset, size.height - 2 * inset), CornerRadius(radius.coerceAtLeast(0f)), style = stroke ?: Fill)
+                }
+            }
+        }
+        val tint = SolidColor(colors.tint(level)); val accent = SolidColor(fill); val outline = SolidColor(colors.hairline)
+        onDrawWithContent {
+            shape(tint, null)
+            if (fill.alpha > 0f) shape(accent, null)
+            drawContent()
+            shape(edge, highlight)
+            shape(outline, hairline)
+        }
+    }
 
 /**
  * Content recorded once per frame so floating glass can blur what lies behind it.

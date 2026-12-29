@@ -2,6 +2,7 @@ package com.quickfiles.app
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.media.ExifInterface
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
@@ -14,6 +15,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -21,12 +23,9 @@ import java.util.concurrent.atomic.AtomicInteger
 class ServerImageDeviceTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
-    private class Photos(private val id: String, count: Int) : StorageProvider {
+    private class Photos(private val id: String, count: Int, private val bytes: ByteArray = photo(600, 900)) : StorageProvider {
         @Volatile var offline = false
         val reads = AtomicInteger()
-        private val bytes = ByteArrayOutputStream().also { out ->
-            Bitmap.createBitmap(600, 900, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(35, 85, 120)); compress(Bitmap.CompressFormat.JPEG, 90, out); recycle() }
-        }.toByteArray()
         val entries = List(count) { i -> FileEntry(StorageLocation(id, "photos/p$i.jpg"), "p$i.jpg", false, bytes.size.toLong(), 1_700_000_000_000, "\"v1\"") }
         private fun online() { if (offline) throw StorageException(StorageError.NETWORK, "연결이 끊겼습니다.") }
         override val capabilities = StorageCapabilities(rangedRead = true)
@@ -39,11 +38,11 @@ class ServerImageDeviceTest {
         }
     }
 
-    private fun open(count: Int, block: (ExplorerViewModel, Photos) -> Unit) {
+    private fun open(count: Int, bytes: ByteArray = photo(600, 900), block: (ExplorerViewModel, Photos) -> Unit) {
         val application = compose.activity.applicationContext as FixtureApplication
         val graph = AppGraph.get(compose.activity)
         val id = "photos-${UUID.randomUUID()}"
-        val photos = Photos(id, count)
+        val photos = Photos(id, count, bytes)
         val folder = StorageLocation(id, "photos")
         application.providers[id] = photos
         lateinit var model: ExplorerViewModel
@@ -86,5 +85,27 @@ class ServerImageDeviceTest {
             compose.waitUntil(15_000) { model.state.value.preview?.entry?.id == photos.entries[page].id && shown() }
             compose.onNodeWithText("${page + 1} / 6").assertExists()
         }
+    }
+
+    /** A camera stores a portrait shot as a landscape picture plus a turn; the dialog names the photo's own size, not the screen's. */
+    @Test fun infoShowsThePhotosOwnResolution() {
+        val file = File.createTempFile("turned", ".jpg", compose.activity.cacheDir)
+        val turned = try {
+            file.writeBytes(photo(3600, 2400))
+            ExifInterface(file).apply { setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_ROTATE_90.toString()); saveAttributes() }
+            file.readBytes()
+        } finally { file.delete() }
+        open(1, turned) { model, photos ->
+            compose.runOnIdle { model.open(photos.entries[0]) }
+            compose.waitUntil(15_000) { shown() }
+            compose.onNodeWithContentDescription("파일 정보").performClick()
+            compose.waitUntil(15_000) { compose.onAllNodesWithText("해상도 · 2400 × 3600 px").fetchSemanticsNodes().isNotEmpty() }
+        }
+    }
+
+    private companion object {
+        fun photo(width: Int, height: Int): ByteArray = ByteArrayOutputStream().also { out ->
+            Bitmap.createBitmap(width, height, Bitmap.Config.RGB_565).apply { eraseColor(Color.rgb(35, 85, 120)); compress(Bitmap.CompressFormat.JPEG, 90, out); recycle() }
+        }.toByteArray()
     }
 }
