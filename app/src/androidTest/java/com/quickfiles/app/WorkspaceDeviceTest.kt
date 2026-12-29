@@ -112,14 +112,14 @@ class WorkspaceDeviceTest {
             compose.onNodeWithTag("folder-switch").performClick(); compose.onNodeWithTag("workspace-location-0").performClick()
             compose.onNodeWithContentDescription("검색").performClick()
             compose.onNodeWithTag("folder-search").performTextReplacement("deep")
-            compose.onNodeWithText("검색 결과가 없습니다.").assertExists()
+            compose.onNodeWithText("검색 결과가 없습니다").assertExists()
             compose.onNodeWithText("하위 폴더 포함 검색").performClick()
             compose.waitUntil(15_000) { !first.state.value.searching && first.state.value.searchResults?.any { it.name == "deep.txt" } == true }
             compose.onNodeWithText("deep.txt").assertIsDisplayed()
             compose.onNode(hasSetTextAction() and hasText("deep")).performTextReplacement("other")
             compose.onNodeWithText("other.txt").assertIsDisplayed()
             compose.onNode(hasSetTextAction() and hasText("other")).performTextClearance()
-            compose.onNodeWithTag("explorer-menu").performClick(); compose.onNodeWithText("즐겨찾기 추가/해제").performClick()
+            compose.onNodeWithTag("explorer-menu").performClick(); compose.onNodeWithTag("menu-favorite").performClick()
             compose.waitUntil { first.places.value.any { it.key == "favorite:${location(a).key}" } }
             runBlocking { graph.settings.save(settings.copy(grid = true)) }
             compose.waitUntil { first.settings.value.grid }

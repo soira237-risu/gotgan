@@ -120,6 +120,7 @@ class CompactNavigationDeviceTest {
         assertNull(model.state.value.preview)
     }
 
+    // Good test: caught edge auto-scroll from #15 keeping the UI from ever going idle (PR #22, fixed in 0c68c07).
     @Test fun dragAddsAndRemovesWithTwoFingersWithoutOpeningFiles() {
         val collection = compose.onNodeWithTag("folder-grid")
         val a = point(1); val b = point(2); val c = point(4)
@@ -140,6 +141,7 @@ class CompactNavigationDeviceTest {
         assertTrue(model.state.value.entries[4].id in model.state.value.selected)
     }
 
+    // Good test: caught edge auto-scroll from #15 keeping the UI from ever going idle (PR #22, fixed in 0c68c07).
     @Test fun listPaintScrollAndHomePreserveOtherPane() {
         runBlocking { graph.settings.update { it.copy(grid = false) } }
         val collection = compose.onNodeWithTag("folder-list")
@@ -174,7 +176,8 @@ class CompactNavigationDeviceTest {
         }
         val memoryBefore = android.os.Debug.getNativeHeapAllocatedSize()
         instrumentation.runOnMainSync { compose.activity.window.addOnFrameMetricsAvailableListener(listener, android.os.Handler(frameThread.looper)) }
-        try { repeat(30) { index ->
+        // Ten round trips cover both ways out, the cancelled predictive Back and any stray re-read; 30 only took longer.
+        try { repeat(CYCLES) { index ->
             compose.onNodeWithTag("entry-${entry.location.path}").performClick()
             compose.waitUntil(10_000) { model.state.value.preview?.asset != null }
             compose.onNodeWithTag("preview").assertIsDisplayed()
@@ -203,9 +206,10 @@ class CompactNavigationDeviceTest {
         val sorted = frames.sorted()
         val p95 = sorted.getOrNull((sorted.size * .95).toInt().coerceAtMost((sorted.size - 1).coerceAtLeast(0)))?.div(1_000_000.0)
         instrumentation.sendStatus(0, android.os.Bundle().apply { putString("stream",
-            "IMAGE_TRANSITIONS cycles=30 refetch=0 frames=${sorted.size} frameTotalP95Ms=$p95 nativeHeapBefore=$memoryBefore nativeHeapAfter=${android.os.Debug.getNativeHeapAllocatedSize()}\n") })
+            "IMAGE_TRANSITIONS cycles=$CYCLES refetch=0 frames=${sorted.size} frameTotalP95Ms=$p95 nativeHeapBefore=$memoryBefore nativeHeapAfter=${android.os.Debug.getNativeHeapAllocatedSize()}\n") })
     }
 
+    // Good test: caught edge auto-scroll from #15 keeping the UI from ever going idle (PR #22, fixed in 0c68c07).
     @Test fun edgePaintScrollsAndIdlePinchStillChangesDensity() {
         val collection = compose.onNodeWithTag("folder-grid")
         val first = point(1)
@@ -229,3 +233,5 @@ class CompactNavigationDeviceTest {
         assertTrue(model.state.value.selected.isEmpty())
     }
 }
+
+private const val CYCLES = 10

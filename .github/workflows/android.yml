@@ -1,5 +1,6 @@
 # Unit tests, lint, a debug APK, a compiled device-test APK and an R8-minified release build on every push and pull request.
 # Device tests run on an emulator in device-tests.yml; NAS and real-phone checks stay on a phone; signed releases come from release.yml on vX.Y.Z tags.
+# The four checks run as parallel jobs: one after another they took a median 12.6 minutes, mostly the R8 build waiting behind the rest.
 name: Android CI
 
 on:
@@ -16,9 +17,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  check:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Unit tests
+            tasks: :app:testDebugUnitTest
+            reports: |
+              app/build/reports/tests/
+              app/build/test-results/
+          - name: Lint
+            tasks: :app:lintDebug
+            reports: app/build/reports/
+          # The project key is never committed, so CI signs with the runner's standard debug key and its APK cannot update an installed app.
+          # Device tests run in device-tests.yml, but a compile error in them should fail here, in minutes.
+          - name: Debug and device test APKs
+            tasks: :app:assembleDebug :app:assembleDebugAndroidTest
+            apk: true
+          # Catches missing R8 keep rules (missing classes, broken shrink) before a tag is pushed.
+          - name: Minified release build
+            tasks: :app:assembleRelease
     steps:
       - uses: actions/checkout@v4
 
@@ -33,29 +55,19 @@ jobs:
       - name: Android SDK packages
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" > /dev/null
 
-      # The project key is never committed, so CI signs with the runner's standard debug key and its APK cannot update an installed app.
-      - name: Unit tests, lint, debug APK
-        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --stacktrace
+      - name: ${{ matrix.name }}
+        run: ./gradlew ${{ matrix.tasks }} --stacktrace
 
-      # Catches missing R8 keep rules (missing classes, broken shrink) before a tag is pushed.
-      - name: Minified release build
-        run: ./gradlew :app:assembleRelease --stacktrace
-
-      # Device tests run in device-tests.yml, but a compile error should fail here, in minutes.
-      - name: Device test APK compiles
-        run: ./gradlew :app:assembleDebugAndroidTest --stacktrace
-
-      - name: Test and lint reports
-        if: always()
+      - name: Reports
+        if: always() && matrix.reports
         uses: actions/upload-artifact@v4
         with:
-          name: reports
-          path: |
-            app/build/reports/
-            app/build/test-results/
+          name: reports-${{ strategy.job-index }}
+          path: ${{ matrix.reports }}
           if-no-files-found: ignore
 
       - name: Debug APK (CI key)
+        if: matrix.apk
         uses: actions/upload-artifact@v4
         with:
           name: gotgan-debug-apk

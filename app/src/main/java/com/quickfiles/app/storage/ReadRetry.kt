@@ -5,10 +5,10 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.*
 
 /** One shared budget across metadata, headers and body, so nested readers never multiply retries. */
-internal class ReadRetryBudget : AbstractCoroutineContextElement(Key) {
+internal class ReadRetryBudget(private val pauses: LongArray = longArrayOf(1000, 3000)) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<ReadRetryBudget>
     private val used = AtomicInteger()
-    fun nextDelay(): Long? = when (used.getAndIncrement()) { 0 -> 1000; 1 -> 3000; else -> null }
+    fun nextDelay(): Long? = pauses.getOrNull(used.getAndIncrement())
 }
 suspend fun <T> retryRead(block: suspend () -> T): T {
     if (currentCoroutineContext()[ReadRetryBudget] != null) return block()

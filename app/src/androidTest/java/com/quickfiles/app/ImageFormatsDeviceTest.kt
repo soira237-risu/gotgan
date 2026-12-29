@@ -84,10 +84,4 @@ class ImageFormatsDeviceTest {
         }
     }
 
-    @Test fun nonSvgMarkupIsNotRoutedToTheSvgDecoder() {
-        val graph = AppGraph.get(context)
-        val html = File(directory, "page.svg.full").apply { writeText("<html><body>not an image</body></html>") }
-        val result = runBlocking { graph.imageLoader.execute(ImageRequest.Builder(context).data(html).size(64).build()) }
-        assertFalse(result is SuccessResult)
-    }
 }

@@ -119,6 +119,7 @@ jobs:
           disable-animations: true
           # Same 411 dp wide screen as a Pixel 6 with fewer pixels: the emulator renders in software.
           script: |
+            .github/device-tests/wait-for-device.sh
             adb shell wm size 720x1600 && adb shell wm density 280
             .github/device-tests/run.sh "$TESTS"
 

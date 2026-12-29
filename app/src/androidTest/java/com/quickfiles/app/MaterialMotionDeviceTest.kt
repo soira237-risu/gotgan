@@ -75,6 +75,7 @@ class MaterialMotionDeviceTest {
         })
     }
 
+    // Good test: caught #17 re-reading a cached folder on every Back (PR #22, fixed in 0c68c07).
     @Test fun backRespondsImmediatelyAndRestoresThe300thFolderWithoutRequery() {
         compose.onNodeWithTag("folder-list").performScrollToIndex(299)
         compose.waitForIdle()

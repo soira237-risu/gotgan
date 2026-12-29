@@ -66,7 +66,8 @@ class WebDavProviderTest {
     }
     @Test fun transientReadsRetryTwiceButAuthenticationDoesNotRetry() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(503)); server.enqueue(MockResponse().setResponseCode(502)); server.enqueue(response(entry("/dav/", true)))
-        assertTrue(provider().list(StorageLocation("nas")).isEmpty())
+        // Same two retries, without the real 1 s and 3 s pauses (ContentCacheTest checks the pauses).
+        assertTrue(withContext(ReadRetryBudget(longArrayOf(0, 0))) { provider().list(StorageLocation("nas")) }.isEmpty())
         assertEquals(3, server.requestCount)
         server.enqueue(MockResponse().setResponseCode(401))
         try { provider().list(StorageLocation("nas")); fail("Authentication should fail") } catch (e: StorageException) { assertEquals(StorageError.AUTH, e.kind) }

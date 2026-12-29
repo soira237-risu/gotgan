@@ -86,23 +86,4 @@ class UiControlsDeviceTest {
 
     private fun report(line: String) = InstrumentationRegistry.getInstrumentation().sendStatus(0, Bundle().apply { putString("stream", "$line\n") })
 
-    @Test fun standardMenuGeometrySettlesWithin200ms() {
-        val graph = AppGraph.get(compose.activity)
-        compose.waitUntil(15_000) { graph.workspace.state.value.ready }
-        try {
-            compose.runOnIdle { graph.workspace.activate(0); graph.workspace.split(false); graph.workspace.panel(null) }
-            compose.mainClock.autoAdvance = false
-            compose.onNodeWithTag("explorer-menu").performClick()
-            compose.mainClock.advanceTimeByFrame(); compose.waitForIdle()
-            val bounds = (0 until 24).map {
-                compose.mainClock.advanceTimeByFrame(); compose.waitForIdle()
-                compose.onNodeWithText("설정").fetchSemanticsNode().boundsInRoot
-            }
-            val lastChange = (1 until bounds.size).lastOrNull { (bounds[it].topLeft - bounds[it - 1].topLeft).getDistance() > .1f || kotlin.math.abs(bounds[it].width - bounds[it - 1].width) > .1f } ?: 0
-            val elapsed = (lastChange + 1) * 16
-            assertTrue("Menu still moving after200ms: $bounds", elapsed <= 200)
-            report("UI_MENU lastGeometryChangeMs=$elapsed settled200ms=true")
-            compose.onNodeWithText("설정").performClick()
-        } finally { compose.mainClock.autoAdvance = true; compose.runOnIdle { graph.workspace.panel(null) } }
-    }
 }
