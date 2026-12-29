@@ -15,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -45,8 +46,9 @@ fun hostKeyFingerprint(key: String): String =
     "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(Base64.getDecoder().decode(key)))
 
 /**
- * SFTP over one SSH session per connection, reconnected on demand. Each listing or metadata call borrows an
- * idle SFTP channel; each read or upload stream gets its own channel, closed with the stream.
+ * SFTP over one SSH session per connection, reconnected on demand. Each call or stream borrows an idle SFTP
+ * channel and gives it back only when every reply it was sent has been read; a read stream gives it back when it
+ * is closed cleanly, an upload when it succeeded.
  * Revisions use size and modification time, which is what SFTP servers offer.
  */
 class SftpProvider(
@@ -66,7 +68,7 @@ class SftpProvider(
         if (!attrs.isDir) throw StorageException(StorageError.UNSUPPORTED, "폴더가 아닙니다.")
         channel.ls(quote(path)).filter { it.filename != "." && it.filename != ".." && it.filename.none { c -> c == '/' || c == '\u0000' } }.map { item ->
             val child = location.child(item.filename)
-            val resolved = if (item.attrs.isLink) runCatching { channel.stat(quote("$path/${item.filename}")) }.getOrNull() else item.attrs
+            val resolved = if (!item.attrs.isLink) item.attrs else try { channel.stat(quote("$path/${item.filename}")) } catch (e: SftpException) { if (e.inStep()) null else throw e }
             if (resolved == null) FileEntry(child, item.filename, false, accessError = "연결 대상을 찾을 수 없는 링크입니다.", isLink = true)
             else entry(child, item.filename, resolved, item.attrs.isLink)
         }
@@ -84,10 +86,10 @@ class SftpProvider(
         val current = stat(location)
         if (current.isDirectory) throw StorageException(StorageError.READ, "폴더는 읽을 수 없습니다.")
         if (expected != null && !expected.matches(current.revision)) throw StorageException(StorageError.CONFLICT, "파일이 변경되었습니다. 다시 열어 주세요.")
-        val channel = open()
+        val channel = borrow()
         try {
-            val stream = runInterruptible(Dispatchers.IO) { channel.get(quote(path(location)), null as SftpProgressMonitor?, offset) }
-            return ReadHandle(MappedStream(stream), current.size?.let { (it - offset).coerceAtLeast(0) }) { channel.disconnect() }
+            val stream = MappedStream(runInterruptible(Dispatchers.IO) { channel.get(quote(path(location)), null as SftpProgressMonitor?, offset) }, channel, ::recycle)
+            return ReadHandle(stream, current.size?.let { (it - offset).coerceAtLeast(0) }) { stream.close() }
         } catch (e: Exception) { channel.disconnect(); throw mapped(e) }
     }
 
@@ -105,8 +107,9 @@ class SftpProvider(
             if (existing == null || !expected.matches(existing.revision)) throw StorageException(StorageError.CONFLICT, "파일이 변경되었습니다. 덮어쓰지 않았습니다.")
         }
         val context = currentCoroutineContext()
-        val channel = open()
+        val channel = borrow()
         var count = 0L
+        var done = false
         try {
             runInterruptible(Dispatchers.IO) {
                 input().use { source ->
@@ -119,7 +122,8 @@ class SftpProvider(
             }
             context.ensureActive()
             if (length != null && count != length) throw StorageException(StorageError.READ, "업로드할 내용을 끝까지 읽지 못했습니다.")
-        } catch (e: Exception) { throw mapped(e) } finally { channel.disconnect() }
+            done = true
+        } catch (e: Exception) { throw mapped(e) } finally { if (done && context.isActive) recycle(channel) else channel.disconnect() }
     }
 
     override suspend fun move(source: StorageLocation, destination: StorageLocation, expected: Revision?) = sftp<Unit> { channel ->
@@ -175,7 +179,12 @@ class SftpProvider(
 
     private fun path(location: StorageLocation): String = if (location.path.isEmpty()) base else base.trimEnd('/') + "/" + location.path
 
+    /**
+     * JSch matches no reply to its request, so a channel goes back to the pool only while every reply it was sent
+     * has been read. A cancelled call may stop mid-reply, so it never does.
+     */
     private suspend fun <T> sftp(block: (ChannelSftp) -> T): T {
+        val context = currentCoroutineContext()
         val channel = borrow()
         var reusable = false
         try {
@@ -183,18 +192,26 @@ class SftpProvider(
             reusable = true
             return result
         } catch (e: SftpException) {
-            reusable = true // a refused request leaves the channel usable
+            reusable = e.inStep()
             throw mapped(e)
         } catch (e: StorageException) { reusable = true; throw e }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { throw mapped(e) }
-        finally {
-            if (reusable && channel.isConnected) synchronized(idle) { if (idle.size < 4) idle.addLast(channel) else channel.disconnect() }
-            else channel.disconnect()
-        }
+        finally { if (reusable && context.isActive) recycle(channel) else channel.disconnect() }
     }
 
-    private suspend fun borrow(): ChannelSftp = synchronized(idle) { idle.removeFirstOrNull() }?.takeIf { it.isConnected && session?.isConnected == true } ?: open()
+    private suspend fun borrow(): ChannelSftp = synchronized(idle) { idle.removeFirstOrNull() }?.takeIf { usable(it) } ?: open()
+
+    /** Only the caller that holds [channel], once, after its last reply was read. */
+    private fun recycle(channel: ChannelSftp) {
+        if (usable(channel)) synchronized(idle) { if (idle.size < 4) { idle.addLast(channel); return } }
+        channel.disconnect()
+    }
+
+    private fun usable(channel: ChannelSftp): Boolean {
+        val current = session ?: return false
+        return current.isConnected && channel.isConnected && !channel.isEOF && runCatching { channel.session }.getOrNull() === current
+    }
 
     private suspend fun open(): ChannelSftp {
         repeat(2) { attempt ->
@@ -266,16 +283,48 @@ class SftpProvider(
             Array(prompt.size) { password }
     }
 
-    /** SFTP read errors surface as plain IOExceptions from the stream; keep the cause. */
-    private class MappedStream(private val inner: InputStream) : InputStream() {
-        override fun read() = guard { inner.read() }
-        override fun read(b: ByteArray, off: Int, len: Int) = guard { inner.read(b, off, len) }
-        override fun available() = guard { inner.available() }
-        override fun close() = inner.close()
-        private inline fun <T> guard(block: () -> T): T = try { block() } catch (e: IOException) { throw StorageException(StorageError.NETWORK, "파일을 읽는 중 연결이 끊어졌습니다.", e) }
+    /**
+     * SFTP read errors surface as plain IOExceptions from the stream; keep the cause. The stream owns its channel
+     * and releases it once, however many threads close it: back to the pool only when no read was running, none
+     * failed, overlapped another or ended without the server's end of file, and closing drained every reply
+     * (JSch reads the replies to outstanding reads, then closes the file). Otherwise the channel is dropped
+     * without draining, since a pipe that lost its place can block until the session times out.
+     * A read after release finds the end.
+     */
+    private class MappedStream(private val inner: InputStream, private val channel: ChannelSftp, private val recycle: (ChannelSftp) -> Unit) : InputStream() {
+        private val lock = Any()
+        private var released = false
+        private var reading = 0
+        private var poisoned = false
+
+        override fun read() = guard(-1) { inner.read() }
+        override fun read(b: ByteArray, off: Int, len: Int) = guard(-1) { inner.read(b, off, len) }
+        override fun available() = guard(0) { inner.available() }
+
+        override fun close() {
+            val clean = synchronized(lock) { if (released) return; released = true; reading == 0 && !poisoned }
+            if (clean && runCatching { inner.close() }.isSuccess) recycle(channel) else channel.disconnect()
+        }
+
+        private inline fun guard(ended: Int, block: () -> Int): Int {
+            synchronized(lock) { if (released) return ended; if (reading++ > 0) poisoned = true }
+            var ok = false
+            try {
+                // JSch answers -1 for the server's end of file, and also when the channel's input ended.
+                return block().also { ok = it >= 0 || (channel.isConnected && !channel.isEOF) }
+            } catch (e: IOException) { throw StorageException(StorageError.NETWORK, "파일을 읽는 중 연결이 끊어졌습니다.", e) }
+            finally { synchronized(lock) { if (!ok) poisoned = true; reading-- } }
+        }
     }
 
     companion object {
+        /**
+         * The server refused the request and its whole reply was read, so the channel is still in step. JSch wraps a
+         * broken or interrupted read (InterruptedIOException included) with a cause, and throws an empty failure on
+         * an unexpected reply, sometimes before reading its body; either may leave a reply behind for the next request.
+         */
+        private fun SftpException.inStep() = cause == null && !message.isNullOrEmpty()
+
         /** JSch expands `*` and `?` in paths; escape them so names are taken literally. */
         fun quote(path: String): String = buildString { path.forEach { if (it == '\\' || it == '*' || it == '?') append('\\'); append(it) } }
 
