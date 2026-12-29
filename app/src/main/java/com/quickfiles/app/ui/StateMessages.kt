@@ -37,6 +37,7 @@ internal fun errorKind(message: String): StateKind = when {
 
 internal class StateAction(val label: String, val tag: String? = null, val onClick: () -> Unit)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun StateMessage(kind: StateKind, body: String, primary: StateAction? = null, secondary: StateAction? = null) {
     val colors = MaterialTheme.colorScheme
@@ -55,9 +56,9 @@ internal fun StateMessage(kind: StateKind, body: String, primary: StateAction? =
         Spacer(Modifier.height(6.dp))
         Text(body, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.widthIn(max = 360.dp))
         if (primary != null || secondary != null) Spacer(Modifier.height(18.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            primary?.let { Button(it.onClick, shape = CircleShape, modifier = Modifier.heightIn(min = 48.dp).then(it.tag?.let { tag -> Modifier.testTag(tag) } ?: Modifier)) { Text(it.label) } }
-            secondary?.let { TextButton(it.onClick, shape = CircleShape, modifier = Modifier.heightIn(min = 48.dp).then(it.tag?.let { tag -> Modifier.testTag(tag) } ?: Modifier)) { Text(it.label) } }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            primary?.let { Button(it.onClick, shapes = capsuleButtonShapes(), modifier = Modifier.heightIn(min = 48.dp).then(it.tag?.let { tag -> Modifier.testTag(tag) } ?: Modifier)) { Text(it.label) } }
+            secondary?.let { TextButton(it.onClick, shapes = capsuleButtonShapes(), modifier = Modifier.heightIn(min = 48.dp).then(it.tag?.let { tag -> Modifier.testTag(tag) } ?: Modifier)) { Text(it.label) } }
         }
     }
 }
@@ -66,10 +67,11 @@ internal fun StateMessage(kind: StateKind, body: String, primary: StateAction? =
 @Composable
 internal fun LoadingState(onCancel: () -> Unit, modifier: Modifier = Modifier, grid: Boolean = true) {
     Column(modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        LinearProgressIndicator(Modifier.fillMaxWidth(), strokeCap = androidx.compose.ui.graphics.StrokeCap.Round)
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        WorkProgress(null, Modifier.fillMaxWidth())
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            BusyIndicator(Modifier.size(36.dp))
             Text("폴더를 읽고 있습니다…", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            TextButton(onCancel, shape = CircleShape) { Text("취소") }
+            TextButton(onCancel, capsuleButtonShapes()) { Text("취소") }
         }
         // Placeholders in the shape of the coming view keep the layout from jumping when the first items arrive.
         val tone = MaterialTheme.colorScheme.surfaceContainerHigh

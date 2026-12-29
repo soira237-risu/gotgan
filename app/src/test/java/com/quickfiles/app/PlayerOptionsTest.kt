@@ -43,4 +43,12 @@ class PlayerOptionsTest {
     @Test fun timestampsRemainUsefulForLongVideo() {
         assertEquals("0:00", clockText(-1)); assertEquals("1:05", clockText(65000)); assertEquals("2:01:09", clockText(7269000))
     }
+    @Test fun upNextTitleFollowsQueueAndRepeatMode() {
+        val queue = listOf(QueueEntry("a", "첫 곡.mp3"), QueueEntry("b", "둘째 곡.mp3"), QueueEntry("c", "셋째 곡.mp3"))
+        assertEquals("둘째 곡.mp3", PlaybackDetails(queue = queue, currentIndex = 0).nextTitle)
+        assertEquals("셋째 곡.mp3", PlaybackDetails(queue = queue, currentIndex = 1).nextTitle)
+        assertNull(PlaybackDetails(queue = queue, currentIndex = 2, repeat = androidx.media3.common.Player.REPEAT_MODE_OFF).nextTitle)
+        assertEquals("첫 곡.mp3", PlaybackDetails(queue = queue, currentIndex = 2, repeat = androidx.media3.common.Player.REPEAT_MODE_ALL).nextTitle)
+        assertNull(PlaybackDetails(queue = listOf(QueueEntry("a", "단독.mp3")), currentIndex = 0, repeat = androidx.media3.common.Player.REPEAT_MODE_ALL).nextTitle)
+    }
 }

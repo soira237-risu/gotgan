@@ -33,7 +33,7 @@
 
 ## Build
 
-Requires JDK 17 and Android SDK 36.
+Requires JDK 17, Android SDK Platform 37.1 and Build Tools 37.0.0.
 
 ```sh
 ./gradlew assembleDebug

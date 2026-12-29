@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
@@ -54,11 +55,13 @@ internal fun strokeStart(pressed: Int, firstDown: Boolean, travelled: Float, tou
     else -> StrokeStart.WAIT
 }
 
-/** Edge auto-scroll speed as a fraction of the maximum: zero outside the band, easing in so the edge itself is fastest. */
-internal fun edgeScrollSpeed(y: Float, height: Float, edge: Float): Float {
+/** Edge auto-scroll speed as a fraction of the maximum: zero outside the band, easing in so the edge itself is fastest.
+ * [bottomInset] shifts the bottom band above floating controls (such as the dock); dragging onto the dock keeps max speed. */
+internal fun edgeScrollSpeed(y: Float, height: Float, edge: Float, bottomInset: Float = 0f): Float {
+    val bottom = (height - bottomInset).coerceAtLeast(edge)
     val depth = when {
         y < edge -> -((edge - y) / edge).coerceIn(0f, 1f)
-        y > height - edge -> ((y - height + edge) / edge).coerceIn(0f, 1f)
+        y > bottom - edge -> ((y - bottom + edge) / edge).coerceIn(0f, 1f)
         else -> 0f
     }
     return depth * abs(depth)
@@ -72,9 +75,12 @@ internal fun Modifier.selectionGestures(
     apply: (Set<String>, Boolean) -> Unit,
     /** Scrolls the collection and returns how far it actually moved. */
     scroll: suspend (Float) -> Float,
+    bottomInset: () -> Dp = { 0.dp },
     pinch: ((Float, Offset) -> Unit)? = null,
     /** Called once when a long press starts a selection stroke, for haptic confirmation. */
     started: () -> Unit = {},
+    /** Called when a drag stroke toggles one or more additional items. */
+    painted: () -> Unit = {},
 ): Modifier = pointerInput(key) {
     coroutineScope {
         val scrollScope = this
@@ -104,6 +110,13 @@ internal fun Modifier.selectionGestures(
                 val pointers = linkedMapOf(first.id to first.position)
                 val edge = 56.dp.toPx()
                 val maxPerSecond = 1600.dp.toPx()
+                fun currentInset() = bottomInset().toPx().coerceAtLeast(0f)
+                // Cells hidden beneath the floating dock paint only once they scroll into the visible list area.
+                fun Offset.inView(): Offset {
+                    val inset = currentInset()
+                    val visibleBottom = (size.height - inset - 1f).coerceAtLeast(0f)
+                    return if (inset > 0f && y > visibleBottom) copy(y = visibleBottom) else this
+                }
                 // Signalled on every pointer event, so the edge scroller can sleep while the finger rests away from an edge.
                 val moved = Channel<Unit>(Channel.CONFLATED)
                 val scrolling = scrollScope.launch {
@@ -114,17 +127,17 @@ internal fun Modifier.selectionGestures(
                     var stalled = false
                     while (isActive) {
                         val waiting = pointers.values.firstOrNull() ?: break
-                        if (stalled || edgeScrollSpeed(waiting.y, size.height.toFloat(), edge) == 0f) { previousFrame = 0L; stalled = false; moved.receive(); continue }
+                        if (stalled || edgeScrollSpeed(waiting.y, size.height.toFloat(), edge, currentInset()) == 0f) { previousFrame = 0L; stalled = false; moved.receive(); continue }
                         val now = withFrameNanos { it }
                         val elapsed = if (previousFrame == 0L) 0f else ((now - previousFrame) / 1_000_000_000f).coerceAtMost(.05f)
                         previousFrame = now
                         val primary = pointers.values.firstOrNull() ?: break
-                        val speed = edgeScrollSpeed(primary.y, size.height.toFloat(), edge)
+                        val speed = edgeScrollSpeed(primary.y, size.height.toFloat(), edge, currentInset())
                         if (speed != 0f && elapsed > 0f) {
                             val requested = speed * maxPerSecond * elapsed
                             if (abs(scroll(requested)) < abs(requested) / 2) stalled = true
-                            val newIds = stroke.visit(hits().filter { hit -> pointers.values.any(hit.bounds::contains) }.map { it.id })
-                            if (newIds.isNotEmpty()) apply(newIds, stroke.selecting)
+                            val newIds = stroke.visit(hits().filter { hit -> pointers.values.any { hit.bounds.contains(it.inView()) } }.map { it.id })
+                            if (newIds.isNotEmpty()) { apply(newIds, stroke.selecting); painted() }
                         }
                     }
                 }
@@ -138,13 +151,13 @@ internal fun Modifier.selectionGestures(
                         next.changes.forEach { change ->
                             val previous = pointers[change.id] ?: change.position
                             if (change.pressed || change.previousPressed) {
-                                visible.forEach { if (crossesCell(previous, change.position, it.bounds)) touched += it.id }
+                                visible.forEach { if (crossesCell(previous.inView(), change.position.inView(), it.bounds)) touched += it.id }
                             }
                             if (change.pressed) pointers[change.id] = change.position else pointers.remove(change.id)
                             change.consume()
                         }
                         val newIds = stroke.visit(touched)
-                        if (newIds.isNotEmpty()) apply(newIds, stroke.selecting)
+                        if (newIds.isNotEmpty()) { apply(newIds, stroke.selecting); painted() }
                         moved.trySend(Unit)
                     } while (next.changes.any { it.pressed })
                 } finally { scrolling.cancel() }

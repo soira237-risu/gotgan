@@ -62,4 +62,12 @@ class SelectionStrokeTest {
         // A finger dragged past the edge does not go faster than the edge itself.
         assertEquals(1f, edgeScrollSpeed(1200f, 1000f, 100f), 1e-6f)
     }
+    @Test fun bottomAutoScrollStartsAboveTheFloatingDock() {
+        // 2000px list, 300px hidden under the dock -> visible bottom is 1700px; 150px edge band starts at 1550px.
+        assertEquals(0f, edgeScrollSpeed(1500f, 2000f, 150f, bottomInset = 300f), 0f)
+        assertEquals(.25f, edgeScrollSpeed(1625f, 2000f, 150f, bottomInset = 300f), 1e-5f)
+        assertEquals(1f, edgeScrollSpeed(1700f, 2000f, 150f, bottomInset = 300f), 1e-6f)
+        assertEquals(1f, edgeScrollSpeed(1950f, 2000f, 150f, bottomInset = 300f), 1e-6f)
+        assertEquals(-1f, edgeScrollSpeed(0f, 2000f, 150f, bottomInset = 300f), 1e-6f)
+    }
 }

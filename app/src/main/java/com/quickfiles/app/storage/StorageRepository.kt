@@ -51,6 +51,12 @@ class StorageRepository(context: Context, private val additionalProvider: (suspe
     }
     private val sessions = HashMap<String, Pair<ConnectionProfile, StorageProvider>>()
 
+    /** Closes and forgets a cached remote provider when its profile is removed or replaced. */
+    fun evict(sourceId: String) {
+        val removed = synchronized(sessions) { sessions.remove(sourceId) }
+        (removed?.second as? java.io.Closeable)?.let { runCatching { it.close() } }
+    }
+
     /** A provider for an address and account, without saving anything; used by the connection check too. */
     fun connect(id: String, url: String, username: String, password: String): StorageProvider = when (Protocol.of(url)) {
         Protocol.WEBDAV -> WebDavProvider(id, url, username, password)

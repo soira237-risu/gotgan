@@ -377,10 +377,14 @@ class Vault(root: File, openRoot: File, private val guard: KeyGuard, private val
         val folder = File(openRoot, item.id).apply { mkdirs() }
         val target = File(folder, item.name)
         if (target.isFile && target.length() == item.size) return@withContext target
-        val part = File(folder, ".part")
-        FileInputStream(File(root, "${item.id}.bin")).buffered().use { input -> part.outputStream().buffered().use { VaultCipher.decrypt(key, input, it) } }
-        check(part.renameTo(target)) { "보관함 파일을 열지 못했습니다." }
-        target
+        val part = File(folder, ".${UUID.randomUUID()}.part")
+        try {
+            FileInputStream(File(root, "${item.id}.bin")).buffered().use { input -> part.outputStream().buffered().use { VaultCipher.decrypt(key, input, it) } }
+            if (!part.renameTo(target) && !(target.isFile && target.length() == item.size)) {
+                throw StorageException(StorageError.READ, "보관함 파일을 열지 못했습니다.")
+            }
+            target
+        } finally { part.delete() }
     }
 
     /** Opens a streaming reader for [item] at [offset] without writing a decrypted copy into [openRoot]. */

@@ -24,6 +24,8 @@ import java.util.concurrent.ConcurrentHashMap
 /** Only this test APK supplies fixture providers. Production has no fixture server or trust exceptions. */
 class GotganTestRunner : AndroidJUnitRunner() {
     private var originalUi: Map<String, SavedValue?>? = null
+    /** Recent locations and opened files as they were before the run; tests browse fixtures and would otherwise fill them. */
+    private var originalRecents: Map<String, SavedValue>? = null
     override fun newApplication(cl: ClassLoader, className: String, context: Context): Application =
         super.newApplication(cl, FixtureApplication::class.java.name, context)
 
@@ -36,6 +38,7 @@ class GotganTestRunner : AndroidJUnitRunner() {
                 graph.ready.await()
                 listOf("tab:A", "tab:B", "workspace:ui").associateWith { graph.dao.saved(it) }
             }
+            originalRecents = runBlocking(Dispatchers.IO) { recentRows(graph).associateBy { it.key } }
         }
         super.onStart()
     }
@@ -68,9 +71,17 @@ class GotganTestRunner : AndroidJUnitRunner() {
                         check(before.all { (key, saved) -> graph.dao.saved(key) == saved }) {
                             "Original browser state was not restored after instrumentation"
                         }
+                        val recents = originalRecents.orEmpty()
+                        // Entries this run added go away, ones it touched get their old order back, and entries inside the
+                        // test sandboxes go too: only earlier unprotected runs can have put them there.
+                        for (row in recentRows(graph)) if (row.key !in recents || isTestSandbox(row.key)) graph.dao.removeSaved(row.key)
+                        for (row in recents.values) if (!isTestSandbox(row.key)) graph.dao.save(row)
+                        check(recentRows(graph).toSet() == recents.values.filterNot { isTestSandbox(it.key) }.toSet()) {
+                            "Recent locations and files were not restored after instrumentation"
+                        }
                     }
                 }
-                sendStatus(0, Bundle().apply { putString("stream", "ORIGINAL_UI_STATE_RESTORED keys=${before.size}\n") })
+                sendStatus(0, Bundle().apply { putString("stream", "ORIGINAL_UI_STATE_RESTORED keys=${before.size} recents=${originalRecents.orEmpty().count { !isTestSandbox(it.key) }}\n") })
             }
         } catch (failure: Exception) {
             code = Activity.RESULT_CANCELED
@@ -81,6 +92,11 @@ class GotganTestRunner : AndroidJUnitRunner() {
         }
     }
 }
+private suspend fun recentRows(graph: AppGraph) = RECENT_PREFIXES.flatMap { graph.dao.savedValues("$it%", Int.MAX_VALUE) }
+private val RECENT_PREFIXES = listOf("recent:", "opened:")
+/** Device tests write only below Download/QuickFilesTest and the NAS /home/FileExplorerTest (AGENTS.md). */
+private fun isTestSandbox(key: String) = key.contains("Download/QuickFilesTest/") || key.endsWith("Download/QuickFilesTest") ||
+    key.contains("/home/FileExplorerTest/") || key.endsWith("/home/FileExplorerTest")
 private fun protectUserState() = InstrumentationRegistry.getArguments().getString("protectUserState") == "true"
 
 class FixtureApplication : GotganApplication() {

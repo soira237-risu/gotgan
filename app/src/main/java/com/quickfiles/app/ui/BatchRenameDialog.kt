@@ -3,7 +3,9 @@ package com.quickfiles.app.ui
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -29,7 +31,7 @@ internal fun BatchRenameDialog(model: ExplorerViewModel, dismiss: () -> Unit) {
         context.plan(template, find, replace, start.toIntOrNull() ?: 1)
     }
     AlertDialog(onDismissRequest = dismiss, title = { Text("${plan.items.size}개 이름 변경") }, modifier = Modifier.testTag("batch-rename"), text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(template, { template = it }, Modifier.fillMaxWidth().testTag("batch-template"), singleLine = true,
                 label = { Text("이름 형식") }, supportingText = { Text("{name}은 원래 이름, {n}은 번호입니다. 확장자는 그대로 둡니다.") })
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -39,7 +41,7 @@ internal fun BatchRenameDialog(model: ExplorerViewModel, dismiss: () -> Unit) {
             OutlinedTextField(start, { value -> start = value.filter(Char::isDigit).take(6) }, Modifier.fillMaxWidth(), singleLine = true,
                 label = { Text("시작 번호") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
             HorizontalDivider()
-            LazyColumn(Modifier.heightIn(max = 240.dp).testTag("batch-preview")) {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(min = 72.dp, max = 220.dp).testTag("batch-preview")) {
                 items(plan.items, key = { it.entry.id }) { item ->
                     Column(Modifier.padding(vertical = 4.dp)) {
                         Text(item.entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
@@ -51,7 +53,7 @@ internal fun BatchRenameDialog(model: ExplorerViewModel, dismiss: () -> Unit) {
             }
         }
     }, confirmButton = {
-        TextButton(shape = MaterialTheme.shapes.small, enabled = plan.valid, modifier = Modifier.testTag("batch-confirm"),
+        TextButton(shapes = capsuleButtonShapes(), enabled = plan.valid, modifier = Modifier.testTag("batch-confirm"),
             onClick = { model.batchRename(plan); dismiss() }) { Text("${plan.renames.size}개 바꾸기") }
-    }, dismissButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = dismiss) { Text("취소") } })
+    }, dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = dismiss) { Text("취소") } })
 }

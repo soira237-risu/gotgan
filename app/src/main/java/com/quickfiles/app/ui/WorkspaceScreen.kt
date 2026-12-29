@@ -67,7 +67,7 @@ internal fun TaskSummary(model: ExplorerViewModel, openAll: () -> Unit) {
     val tasks by remember(model) { model.graph.dao.tasks() }.collectAsStateWithLifecycle(emptyList())
     val active = tasks.filter { taskTone(it.state) == StatusTone.ACTIVE }
     val recent = tasks.filter { taskTone(it.state) != StatusTone.ACTIVE }.take(3)
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (tasks.isEmpty()) Text("진행 중인 작업이 없습니다.", Modifier.padding(4.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
         (active + recent).take(5).forEach { task ->
             Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow, MaterialTheme.shapes.large).padding(12.dp),
@@ -79,7 +79,7 @@ internal fun TaskSummary(model: ExplorerViewModel, openAll: () -> Unit) {
                     Text(taskKindLabel(task.kind), style = MaterialTheme.typography.titleMedium, maxLines = 1,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                     if (task.state == "RUNNING" && task.totalBytes > 0) {
-                        LinearProgressIndicator(progress = { (task.bytes.toFloat() / task.totalBytes).coerceIn(0f, 1f) }, Modifier.fillMaxWidth(), strokeCap = androidx.compose.ui.graphics.StrokeCap.Round)
+                        WorkProgress({ (task.bytes.toFloat() / task.totalBytes).coerceIn(0f, 1f) }, Modifier.fillMaxWidth())
                         Text("${formatBytes(task.bytes)} / ${formatBytes(task.totalBytes)} · ${formatBytes(task.speed)}/s", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     } else Text(task.message.ifBlank { "완료 ${task.completed} · 실패 ${task.failed}" }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
@@ -101,9 +101,14 @@ internal fun TasksPanel(model: ExplorerViewModel) {
     var savingAs by remember { mutableStateOf<FileTask?>(null) }
     var saveName by remember { mutableStateOf("") }
     var saveError by remember { mutableStateOf<String?>(null) }
-    if (tasks.isEmpty()) Text("아직 작업이 없습니다. 복사·이동·휴지통 이동 같은 작업이 여기에 기록됩니다.", Modifier.padding(start = 4.dp, top = 16.dp),
-        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp)) {
+    val hasClearable = remember(tasks) { tasks.any { it.state == "COMPLETE" || (it.state == "CANCELLED" && it.kind !in listOf("SAVE", "SAVE_AS")) } }
+    if (hasClearable) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.End) {
+            PillButton("완료 기록 비우기", { model.clearFinishedTasks() }, Modifier.testTag("tasks-clear-finished"))
+        }
+    }
+    if (tasks.isEmpty()) StateMessage(StateKind.EMPTY, "아직 작업이 없습니다. 복사·이동·휴지통 이동 같은 작업이 여기에 기록됩니다.")
+    else LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp)) {
         items(tasks, key = { it.id }) { task ->
             var details by remember(task.id) { mutableStateOf<List<TaskItem>?>(null) }
             var detailLimit by remember(task.id) { mutableIntStateOf(50) }
@@ -121,8 +126,8 @@ internal fun TasksPanel(model: ExplorerViewModel) {
                 if (task.message.isNotBlank() && !counts.startsWith(task.message)) Text(task.message, style = MaterialTheme.typography.bodyMedium)
                 Text(counts, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (task.state == "RUNNING") {
-                    if (task.totalBytes > 0) LinearProgressIndicator(progress = { (task.bytes.toFloat() / task.totalBytes).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), strokeCap = androidx.compose.ui.graphics.StrokeCap.Round)
-                    else LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 4.dp), strokeCap = androidx.compose.ui.graphics.StrokeCap.Round)
+                    if (task.totalBytes > 0) WorkProgress({ (task.bytes.toFloat() / task.totalBytes).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().padding(vertical = 4.dp))
+                    else WorkProgress(null, Modifier.fillMaxWidth().padding(vertical = 4.dp))
                     Text("${formatBytes(task.bytes)} / ${if (task.totalBytes >= 0) formatBytes(task.totalBytes) else "계산 중"} · ${formatBytes(task.speed)}/s", style = MaterialTheme.typography.bodySmall)
                     if (task.totalBytes > 0) Text("남은 전송량 ${formatBytes((task.totalBytes - task.bytes).coerceAtLeast(0))}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -141,12 +146,12 @@ internal fun TasksPanel(model: ExplorerViewModel) {
                         Text(runCatching { decodeLocation(result.source).path.substringAfterLast('/') }.getOrDefault(kind), style = MaterialTheme.typography.labelLarge)
                         Text(result.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     }
-                    if (rows.size > detailLimit) TextButton(shape = MaterialTheme.shapes.small, onClick = { detailLimit += 50 }) { Text("다음 50개") }
+                    if (rows.size > detailLimit) TextButton(shapes = capsuleButtonShapes(), onClick = { detailLimit += 50 }) { Text("다음 50개") }
                 }
             } }
         }
     }
-    savingAs?.let { task -> AlertDialog(onDismissRequest = { savingAs = null }, title = { Text("보존한 편집 내용 저장") }, text = { Column { OutlinedTextField(saveName, { saveName = it }, singleLine = true, label = { Text("새 파일 이름") }); saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) } } }, confirmButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = {
+    savingAs?.let { task -> AlertDialog(onDismissRequest = { savingAs = null }, title = { Text("보존한 편집 내용 저장") }, text = { Column { OutlinedTextField(saveName, { saveName = it }, singleLine = true, label = { Text("새 파일 이름") }); saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) } } }, confirmButton = { TextButton(shapes = capsuleButtonShapes(), onClick = {
         scope.launch {
             try {
                 requireFileName(saveName)
@@ -155,7 +160,7 @@ internal fun TasksPanel(model: ExplorerViewModel) {
                 TransferScheduler.schedule(context, !com.quickfiles.app.storage.isLocalSource(destination.sourceId)); savingAs = null
             } catch (e: Exception) { saveError = readableError(e) }
         }
-    }) { Text("저장") } }, dismissButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = { savingAs = null }) { Text("취소") } }) }
+    }) { Text("저장") } }, dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { savingAs = null }) { Text("취소") } }) }
 }
 
 @Composable
@@ -171,9 +176,8 @@ internal fun TrashPanel(model: ExplorerViewModel) {
         PillButton("영구 삭제", { purge = selected.toList() }, enabled = selected.isNotEmpty())
         PillButton("비우기", { purge = items.map { it.id } }, enabled = items.isNotEmpty())
     }
-    if (items.isEmpty()) Text("휴지통이 비어 있습니다. 삭제한 파일은 여기에 보관되고 직접 비우기 전까지 남아 있습니다.", Modifier.padding(start = 4.dp, top = 8.dp),
-        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    else LazyColumn(Modifier.background(MaterialTheme.colorScheme.surfaceContainerLow, MaterialTheme.shapes.large), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) { items(items, key = { it.id }) { item ->
+    if (items.isEmpty()) StateMessage(StateKind.EMPTY, "휴지통이 비어 있습니다. 삭제한 파일은 여기에 보관되고 직접 비우기 전까지 남아 있습니다.")
+    else LazyColumn(Modifier.background(MaterialTheme.colorScheme.surfaceContainerLow, MaterialTheme.shapes.large), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp)) { items(items, key = { it.id }, contentType = { "trash" }) { item ->
         val checked = item.id in selected
         Row(Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox, onValueChange = { chosen = if (it) selected + item.id else selected - item.id }).heightIn(min = 60.dp).padding(vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -189,7 +193,7 @@ internal fun TrashPanel(model: ExplorerViewModel) {
         }
         if (item != items.last()) GroupDivider()
     } }
-    purge?.let { ids -> AlertDialog(onDismissRequest = { purge = null }, title = { Text("${ids.size}개 영구 삭제") }, text = { Text("선택한 휴지통 항목을 영구 삭제합니다. 이 작업은 되돌릴 수 없습니다.") }, confirmButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = { model.enqueue("PURGE", emptyList(), null, extra = JSONObject().put("trashIds", JSONArray(ids))); purge = null; chosen = emptySet() }) { Text("영구 삭제") } }, dismissButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = { purge = null }) { Text("취소") } }) }
+    purge?.let { ids -> AlertDialog(onDismissRequest = { purge = null }, title = { Text("${ids.size}개 영구 삭제") }, text = { Text("선택한 휴지통 항목을 영구 삭제합니다. 이 작업은 되돌릴 수 없습니다.") }, confirmButton = { TextButton(shapes = capsuleButtonShapes(), colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error), onClick = { model.enqueue("PURGE", emptyList(), null, extra = JSONObject().put("trashIds", JSONArray(ids))); purge = null; chosen = emptySet() }) { Text("영구 삭제") } }, dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { purge = null }) { Text("취소") } }) }
 }
 
 @Composable
@@ -220,7 +224,7 @@ internal fun SettingsPanel(model: ExplorerViewModel) {
             ToggleRow("격자로 보기", settings.grid) { value -> model.updateSettings { it.copy(grid = value) } }
             GroupDivider()
             Text("미리보기 캐시 ${settings.cacheMiB}MiB", Modifier.padding(top = 12.dp))
-            Slider(settings.cacheMiB.toFloat(), { value -> model.updateSettings { it.copy(cacheMiB = (value / 256).toInt() * 256) } }, valueRange = 256f..4096f, steps = 14,
+            ValueSlider(settings.cacheMiB.toFloat(), { value -> model.updateSettings { it.copy(cacheMiB = (value / 256).toInt() * 256) } }, valueRange = 256f..4096f, steps = 14,
                 modifier = Modifier.semantics { contentDescription = "미리보기 캐시 한도"; stateDescription = "${settings.cacheMiB}MiB" })
         }
         SectionLabel("자동 백업")
@@ -234,7 +238,7 @@ internal fun SettingsPanel(model: ExplorerViewModel) {
             ToggleRow("텍스트 줄바꿈", settings.wrapText) { value -> model.updateSettings { it.copy(wrapText = value) } }
             GroupDivider()
             Text("글자 크기 ${settings.textSize}", Modifier.padding(top = 12.dp))
-            Slider(settings.textSize.toFloat(), { value -> model.updateSettings { it.copy(textSize = value.toInt()) } }, valueRange = 12f..32f, steps = 19,
+            ValueSlider(settings.textSize.toFloat(), { value -> model.updateSettings { it.copy(textSize = value.toInt()) } }, valueRange = 12f..32f, steps = 19,
                 modifier = Modifier.semantics { contentDescription = "텍스트 글자 크기"; stateDescription = "${settings.textSize}sp" })
         }
         CrashReportsSection(model.graph.crashLog)
@@ -253,8 +257,18 @@ private fun FileInfo(entry: FileEntry, model: ExplorerViewModel) {
         size = try { model.folderSize(entry).let { (bytes, files) -> "${formatBytes(bytes)} · 파일 ${files}개" } }
             catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { "크기를 계산하지 못했습니다. ${readableError(e)}" }
     }
-    Text("${entry.name}\n${model.sourceName(entry.location.sourceId)} / ${entry.location.path}\n$size\n${entry.modified?.let(UiDateFormats::formatDefaultDateTime).orEmpty()}",
-        Modifier.testTag("file-info"))
+    Column(Modifier.testTag("file-info"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        @Composable fun infoRow(label: String, value: String) {
+            Column {
+                Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(value, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        infoRow("이름", entry.name)
+        infoRow("위치", "${model.sourceName(entry.location.sourceId)} / ${entry.location.path}")
+        infoRow("크기", size)
+        entry.modified?.let { infoRow("수정 시각", UiDateFormats.formatDefaultDateTime(it)) }
+    }
     if (!entry.isDirectory) ChecksumSection(entry, model)
 }
 
@@ -278,9 +292,9 @@ private fun ChecksumSection(entry: FileEntry, model: ExplorerViewModel) {
                 val total = entry.size
                 if (total != null && total > 0) LinearProgressIndicator({ read.toFloat() / total }, Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text("체크섬 계산 중 · ${formatBytes(read)}${total?.let { " / ${formatBytes(it)}" }.orEmpty()}", style = MaterialTheme.typography.bodySmall)
-                TextButton(shape = MaterialTheme.shapes.small, onClick = { running = false }) { Text("중지") }
+                TextButton(shapes = capsuleButtonShapes(), onClick = { running = false }) { Text("중지") }
             }
-            done == null -> OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { read = 0; running = true }, modifier = Modifier.testTag("compute-checksums")) {
+            done == null -> OutlinedButton(shapes = capsuleButtonShapes(), onClick = { read = 0; running = true }, modifier = Modifier.testTag("compute-checksums")) {
                 Text(if (isDeviceSource(entry.location.sourceId)) "체크섬 계산" else "체크섬 계산 (파일 전체를 내려받습니다)")
             }
             else -> {
@@ -303,8 +317,8 @@ private fun ChecksumSection(entry: FileEntry, model: ExplorerViewModel) {
                 OutlinedTextField(expected, { expected = it }, Modifier.fillMaxWidth().testTag("checksum-compare"), label = { Text("비교할 값 붙여넣기") }, singleLine = true)
                 if (expected.isNotBlank()) {
                     val match = Checksums.match(done, expected)
-                    Text(match?.let { "${it.label} 값과 일치합니다." } ?: "어떤 값과도 일치하지 않습니다.", modifier = Modifier.testTag("checksum-result"),
-                        color = if (match != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                    Text(match?.let { "${it.label} 값과 일치합니다." } ?: "어떤 값과도 일치하지 않습니다.", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("checksum-result"),
+                        color = if (match != null) com.quickfiles.app.ui.theme.LocalThemeExtras.current.success else MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                 }
             }
         }
@@ -374,9 +388,14 @@ internal fun FileActions(state: ExplorerState, model: ExplorerViewModel, command
                     }
                 }
             }
-        }, confirmButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = ::confirm, enabled = ready, modifier = Modifier.testTag("name-confirm")) {
-            Text(when (title) { "파일 정보" -> "닫기"; "휴지통으로 이동" -> "휴지통으로 이동"; "잠금 보관함으로 이동" -> "옮기기"; "보관함에서 영구 삭제" -> "영구 삭제"; "이름 변경" -> "바꾸기"; else -> "만들기" })
-        } }, dismissButton = { if (title != "파일 정보") TextButton(shape = MaterialTheme.shapes.small, onClick = { action = null }) { Text("취소") } })
+        }, confirmButton = {
+            val alarming = title == "휴지통으로 이동" || title == "보관함에서 영구 삭제"
+            TextButton(shapes = capsuleButtonShapes(), onClick = ::confirm, enabled = ready,
+                colors = if (alarming) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors(),
+                modifier = Modifier.testTag("name-confirm")) {
+                Text(when (title) { "파일 정보" -> "닫기"; "휴지통으로 이동" -> "휴지통으로 이동"; "잠금 보관함으로 이동" -> "옮기기"; "보관함에서 영구 삭제" -> "영구 삭제"; "이름 변경" -> "바꾸기"; else -> "만들기" })
+            }
+        }, dismissButton = { if (title != "파일 정보") TextButton(shapes = capsuleButtonShapes(), onClick = { action = null }) { Text("취소") } })
     }
 }
 
@@ -387,6 +406,7 @@ private fun BackupSettings(model: ExplorerViewModel) {
     val rules by model.backups.collectAsStateWithLifecycle()
     // Room makes a new Flow per call; remembering it keeps a recomposition from restarting the query.
     val tasks by remember(model) { model.graph.dao.tasks() }.collectAsStateWithLifecycle(emptyList())
+    var deleting by remember { mutableStateOf<com.quickfiles.app.operations.BackupRule?>(null) }
     GroupCard(Modifier.testTag("backup-settings")) {
         if (rules.isEmpty()) Text("휴대폰 폴더를 연 뒤 더보기 메뉴의 ‘이 폴더 자동 백업’으로 서버 폴더를 고르면, 새 파일을 와이파이에서 ${com.quickfiles.app.operations.BackupScheduler.INTERVAL_HOURS}시간마다 올립니다. 서버나 휴대폰의 파일은 지우지 않습니다.",
             Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -394,12 +414,13 @@ private fun BackupSettings(model: ExplorerViewModel) {
             if (index > 0) GroupDivider()
             val last = rule.lastTask?.let { id -> tasks.firstOrNull { it.id == id } }
             Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).toggleable(rule.enabled, role = Role.Switch, onValueChange = { model.setBackupEnabled(rule, it) }),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
                         Text("${model.sourceName(rule.source.sourceId)} / ${rule.source.path}", style = MaterialTheme.typography.bodyLarge)
                         Text("→ ${model.sourceName(rule.destination.sourceId)} / ${rule.destination.path.ifEmpty { "(최상위)" }}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Switch(rule.enabled, { model.setBackupEnabled(rule, it) }, modifier = Modifier.semantics { contentDescription = "${rule.source.path} 자동 백업" })
+                    Switch(rule.enabled, null, modifier = Modifier.semantics { contentDescription = "${rule.source.path} 자동 백업" })
                 }
                 Text(when {
                     last?.state == "PAUSED" -> "백업 일시정지 · ${last.message}"
@@ -409,9 +430,18 @@ private fun BackupSettings(model: ExplorerViewModel) {
                 }, style = MaterialTheme.typography.bodySmall, color = if (last?.state == "FAILED") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PillButton("지금 백업", { model.backupNow(rule) }, enabled = last?.state == "PAUSED" || last?.state !in com.quickfiles.app.operations.BackupRules.ACTIVE)
-                    PillButton("삭제", { model.removeBackup(rule) })
+                    PillButton("삭제", { deleting = rule })
                 }
             }
         }
+    }
+    deleting?.let { rule ->
+        AlertDialog(onDismissRequest = { deleting = null }, title = { Text("자동 백업 삭제") },
+            text = { Text("‘${rule.source.path}’의 자동 백업 규칙을 삭제합니다. 이미 서버에 올린 파일과 휴대폰 파일은 그대로 남습니다.") },
+            confirmButton = {
+                TextButton(shapes = capsuleButtonShapes(), colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    onClick = { model.removeBackup(rule); deleting = null }) { Text("삭제") }
+            },
+            dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { deleting = null }) { Text("취소") } })
     }
 }

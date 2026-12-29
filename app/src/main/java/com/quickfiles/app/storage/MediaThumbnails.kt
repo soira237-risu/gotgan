@@ -150,6 +150,10 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
             val result = try {
                 if (entry.isVideo) ThumbnailUtils.createVideoThumbnail(file, Size(size, size), signal)
                 else ThumbnailUtils.createAudioThumbnail(file, Size(size, size), signal)
+            } catch (e: android.os.OperationCanceledException) {
+                // Scrolling a tile off-screen cancels thumbnail creation; never persist a permanent ".none" miss for it.
+                continuation.resumeWith(Result.failure(kotlinx.coroutines.CancellationException("thumbnail cancelled", e)))
+                return@suspendCancellableCoroutine
             } catch (_: IOException) { null } // no frame or no embedded art
             continuation.resumeWith(Result.success(result))
         }
@@ -162,11 +166,19 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
         try {
             retriever.setDataSource(source)
             coroutineContext.ensureActive()
-            return if (entry.isVideo) {
+            val made = if (entry.isVideo) {
                 val frame = retriever.getScaledFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, size, size)
                     ?: retriever.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, size, size)
                 frame
             } else retriever.embeddedPicture?.let { decodeScaled(it, size) }
+            // The retriever may also answer "no frame" after a failed read; that says nothing about the file.
+            if (made == null) source.transientError?.let { throw it }
+            return made
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            // MediaMetadataRetriever wraps JNI read failures in RuntimeException; preserve transient storage/network errors so they are not cached as permanent misses.
+            source.transientError?.let { throw it }
+            throw e
         } finally { retriever.release(); source.close() }
     }
 
@@ -279,6 +291,7 @@ internal class RangedStream(private val blocks: RangedBlocks, private val length
 /** Hands MediaMetadataRetriever's reads to a [RangedBlocks] reader. */
 internal class RangedMediaSource(provider: StorageProvider, entry: FileEntry, private val length: Long) : MediaDataSource() {
     private val blocks = RangedBlocks(provider, entry, length)
+    val transientError: StorageException? get() = blocks.transientError
     override fun getSize(): Long = length
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int = blocks.readAt(position, buffer, offset, size)
     override fun close() = blocks.close()
@@ -295,6 +308,7 @@ internal class RangedBlocks(private val provider: StorageProvider, private val e
     private var active: ReadHandle? = null
     private var activePos = 0L
     var fetched = 0L; private set
+    @Volatile var transientError: StorageException? = null; private set
 
     @Synchronized fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         if (position < 0 || position >= length) return -1
@@ -315,7 +329,10 @@ internal class RangedBlocks(private val provider: StorageProvider, private val e
     private fun block(start: Long): ByteArray = blocks[start] ?: run {
         val want = minOf(block, length - start).toInt()
         if (fetched + want > budget) { closeActive(); throw OverBudget() }
-        val bytes = fetch(start, want)
+        val bytes = try { fetch(start, want) } catch (e: IOException) {
+            transientError = e as? StorageException ?: StorageException(StorageError.NETWORK, "미리보기를 읽지 못했습니다.", e)
+            throw e
+        }
         fetched += bytes.size
         blocks[start] = bytes
         if (blocks.size > kept) blocks.remove(blocks.keys.first())

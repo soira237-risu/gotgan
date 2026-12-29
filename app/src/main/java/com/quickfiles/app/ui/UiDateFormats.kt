@@ -27,13 +27,13 @@ internal object UiDateFormats {
     private val holders = ThreadLocal.withInitial { Holder() }
 
     /** Same output as `DateFormat.getDateInstance(DateFormat.SHORT).format(Date(millis))`. */
-    fun formatShortDate(millis: Long): String = holders.get().format(millis, SHORT_DATE)
+    fun formatShortDate(millis: Long): String = holders.get()!!.format(millis, SHORT_DATE)
 
     /** Same output as `DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(millis))`. */
-    fun formatShortDateTime(millis: Long): String = holders.get().format(millis, SHORT_DATE_TIME)
+    fun formatShortDateTime(millis: Long): String = holders.get()!!.format(millis, SHORT_DATE_TIME)
 
     /** Same output as `DateFormat.getDateTimeInstance().format(Date(millis))`. */
-    fun formatDefaultDateTime(millis: Long): String = holders.get().format(millis, DEFAULT_DATE_TIME)
+    fun formatDefaultDateTime(millis: Long): String = holders.get()!!.format(millis, DEFAULT_DATE_TIME)
 
     private class Holder {
         private var builtFor = -1
