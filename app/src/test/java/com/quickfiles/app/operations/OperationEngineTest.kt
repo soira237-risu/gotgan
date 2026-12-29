@@ -55,6 +55,86 @@ class OperationEngineTest {
         assertEquals("one", phone.text("DCIM/Camera/1.jpg"))
         assertEquals(second, rules.load().single().lastTask)
     }
+    /** The NAS as the engine sees it, counting stats (and so finds) per path and listings under the backup folder. */
+    private class Counted(val inner: MemoryStorage, val failList: Boolean = false, val afterList: () -> Unit = {}) : WritableStorageProvider by inner {
+        val stats = mutableMapOf<String, Int>(); var lists = 0
+        override suspend fun stat(location: StorageLocation): FileEntry { stats.merge(location.path, 1, Int::plus); return inner.stat(location) }
+        override suspend fun list(location: StorageLocation): List<FileEntry> {
+            lists++
+            if (failList) throw StorageException(StorageError.NETWORK, "listing dropped")
+            return inner.list(location).also { afterList() }
+        }
+        fun reset() { stats.clear(); lists = 0 }
+    }
+    private fun backup(engine: OperationEngine) = runBlocking {
+        engine.enqueue("BACKUP", listOf(StorageLocation("phone", "DCIM/Camera")), StorageLocation("nas", "backup"), ConflictPolicy.MERGE).also { engine.drain() }
+    }
+    private fun camera(vararg names: String) { phone.folder("DCIM"); phone.folder("DCIM/Camera"); names.forEach { phone.file("DCIM/Camera/$it", "phone $it") } }
+
+    @Test fun aBackupPassListsTheServerFolderOnceInsteadOfAskingAboutEveryFile() = runBlocking {
+        camera(*Array(50) { "$it.jpg" }); nas.folder("backup")
+        val counted = Counted(nas)
+        val engine = OperationEngine(journal, { if (it == "phone") phone else counted }, recordError = { _, _, _ -> })
+        assertEquals("COMPLETE", journal.task(backup(engine))!!.state)
+        println("first pass (50 new): stats=${counted.stats.values.sum()} lists=${counted.lists}")
+        counted.reset(); phone.file("DCIM/Camera/new.jpg", "phone new")
+        val second = backup(engine)
+        val existing = (0 until 50).sumOf { counted.stats["backup/Camera/$it.jpg"] ?: 0 }
+        println("second pass (50 held + 1 new): stats=${counted.stats.values.sum()} on held files=$existing lists=${counted.lists}")
+        assertEquals("COMPLETE", journal.task(second)!!.state)
+        assertEquals("phone new", nas.text("backup/Camera/new.jpg"))
+        assertEquals("Files already on the server are not asked about one by one", 0, existing)
+        assertEquals(1, counted.lists)
+        // The folder itself (2) and the new file's stage and commit checks (3), whatever the number of files already held.
+        assertEquals(5, counted.stats.values.sum())
+    }
+    @Test fun aBackupStillAsksTheServerAboutANameThatDiffersOnlyInCase() = runBlocking {
+        nas.ignoreCase = true; nas.folder("backup"); nas.folder("backup/Camera"); nas.file("backup/Camera/IMG.JPG", "server")
+        camera("img.jpg", "other.jpg")
+        val task = backup(engine())
+        assertEquals("The server already holds it under another case, which is a skip, not a failure", "COMPLETE", journal.task(task)!!.state)
+        assertEquals("server", nas.text("backup/Camera/IMG.JPG"))
+        assertEquals(setOf("backup/Camera/IMG.JPG", "backup/Camera/other.jpg"), nas.nodes.keys.filter { it.startsWith("backup/Camera/") }.toSet())
+    }
+    @Test fun aBackupStillAsksTheServerAboutANameInAnotherUnicodeForm() = runBlocking {
+        val nfc = java.text.Normalizer.normalize("사진.jpg", java.text.Normalizer.Form.NFC)
+        val nfd = java.text.Normalizer.normalize(nfc, java.text.Normalizer.Form.NFD)
+        assertNotEquals(nfc, nfd)
+        nas.ignoreForm = true; nas.folder("backup"); nas.folder("backup/Camera"); nas.file("backup/Camera/$nfd", "server")
+        camera(nfc)
+        val task = backup(engine())
+        assertEquals("COMPLETE", journal.task(task)!!.state)
+        assertEquals("server", nas.text("backup/Camera/$nfd"))
+        assertEquals(listOf("backup/Camera/$nfd"), nas.nodes.keys.filter { it.startsWith("backup/Camera/") })
+    }
+    @Test fun aResumedBackupAsksTheServerPerFileAndAFailedListingFallsBackToIt() = runBlocking {
+        camera("held.jpg", "new.jpg"); nas.folder("backup"); nas.folder("backup/Camera"); nas.file("backup/Camera/held.jpg", "server")
+        val counted = Counted(nas)
+        val engine = OperationEngine(journal, { if (it == "phone") phone else counted }, recordError = { _, _, _ -> })
+        nas.noSpace = true
+        val task = backup(engine)
+        assertEquals("FAILED", journal.task(task)!!.state)
+        nas.noSpace = false; counted.reset()
+        engine.resume(task); engine.drain()
+        assertEquals("COMPLETE", journal.task(task)!!.state)
+        assertEquals("A folder planned by an earlier run is not trusted to a listing", 0, counted.lists)
+        assertTrue((counted.stats["backup/Camera/held.jpg"] ?: 0) >= 1)
+        assertEquals("server", nas.text("backup/Camera/held.jpg")); assertEquals("phone new.jpg", nas.text("backup/Camera/new.jpg"))
+        val failing = Counted(nas, failList = true)
+        phone.file("DCIM/Camera/third.jpg", "phone third.jpg")
+        val again = OperationEngine(journal, { if (it == "phone") phone else failing }, recordError = { _, _, _ -> })
+        assertEquals("COMPLETE", journal.task(backup(again))!!.state)
+        assertEquals(1, failing.lists); assertTrue((failing.stats["backup/Camera/held.jpg"] ?: 0) >= 1)
+        assertEquals("server", nas.text("backup/Camera/held.jpg")); assertEquals("phone third.jpg", nas.text("backup/Camera/third.jpg"))
+    }
+    @Test fun aFileThatAppearsOnTheServerAfterTheListingIsNeverOverwritten() = runBlocking {
+        camera("late.jpg"); nas.folder("backup"); nas.folder("backup/Camera")
+        val counted = Counted(nas) { nas.file("backup/Camera/late.jpg", "server") }
+        val engine = OperationEngine(journal, { if (it == "phone") phone else counted }, recordError = { _, _, _ -> })
+        val task = backup(engine)
+        assertEquals("FAILED", journal.task(task)!!.state)
+        assertEquals("server", nas.text("backup/Camera/late.jpg"))
+    }
     @Test fun backupRulesRoundTripAndRejectWrongDirections() {
         val rule = BackupRule(source = StorageLocation("phone", "DCIM/Camera"), destination = StorageLocation("nas", "backup"), enabled = false, lastRun = 5, lastTask = "t")
         assertEquals(rule, BackupRule.decode(rule.encode()))
@@ -397,7 +477,10 @@ class OperationEngineTest {
         var puts = 0; var deletes = 0
         /** Like shared phone storage: names are found regardless of letter case, but kept as written. */
         var ignoreCase = false
-        private fun stored(path: String) = if (!ignoreCase) path else nodes.keys.firstOrNull { it.equals(path, ignoreCase = true) } ?: path
+        /** Like a Mac share: a name in NFD and the same name in NFC are one file. */
+        var ignoreForm = false
+        private fun form(path: String) = if (ignoreForm) java.text.Normalizer.normalize(path, java.text.Normalizer.Form.NFC) else path
+        private fun stored(path: String) = if (!ignoreCase && !ignoreForm) path else nodes.keys.firstOrNull { form(it).equals(form(path), ignoreCase) } ?: path
         /** Full or ranged opens per path, to see how often a file is read back. */
         val reads = mutableMapOf<String, Int>()
         override val capabilities = StorageCapabilities(true, true, true)
