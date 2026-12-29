@@ -87,6 +87,8 @@ class PlaybackService : MediaSessionService() {
     private var positionSaver: Job? = null
     private fun savePosition() {
         val item = player.currentMediaItem ?: return
+        // Vault filenames are private; never persist them in plaintext Room state.
+        if (item.mediaId.startsWith("${com.quickfiles.app.storage.VAULT_SOURCE}:")) return
         val position = resumePosition(player.currentPosition, player.duration, player.playbackState == Player.STATE_ENDED)
         scope.launch { graph.dao.save(SavedValue("playback:${item.mediaId}", position.toString())) }
     }
@@ -99,7 +101,7 @@ class PlaybackService : MediaSessionService() {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val remote = mediaItem?.localConfiguration?.uri?.let { uri ->
                 runCatching { StorageDataSource.decodeMediaUri(uri).sourceId }.getOrNull()
-            }?.let { !com.quickfiles.app.storage.isLocalSource(it) && it != com.quickfiles.app.storage.INBOX_SOURCE } ?: true
+            }?.let { !com.quickfiles.app.storage.isDeviceSource(it) } ?: true
             player.setWakeMode(if (remote) C.WAKE_MODE_NETWORK else C.WAKE_MODE_LOCAL)
         }
     }
@@ -156,7 +158,8 @@ class PlaybackService : MediaSessionService() {
             val selectedId = mediaItem?.mediaId.orEmpty()
             observedMediaId = selectedId
             // A playlist moving on by itself means the previous item played to its end; reopen it from the start.
-            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && previousId.isNotEmpty() && previousId != selectedId) {
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && previousId.isNotEmpty() && previousId != selectedId &&
+                !previousId.startsWith("${com.quickfiles.app.storage.VAULT_SOURCE}:")) {
                 scope.launch { graph.dao.save(SavedValue("playback:$previousId", "0")) }
             }
             if (timer.onCurrentItemChanged(selectedId)) {
@@ -324,7 +327,9 @@ class PlaybackService : MediaSessionService() {
         publishSessionState()
         graph.playback.onServiceStopped()
         scope.launch(Dispatchers.IO) {
-            if (!itemId.isNullOrEmpty()) graph.dao.save(SavedValue("playback:$itemId", position.toString()))
+            if (!itemId.isNullOrEmpty() && !itemId.startsWith("${com.quickfiles.app.storage.VAULT_SOURCE}:")) {
+                graph.dao.save(SavedValue("playback:$itemId", position.toString()))
+            }
             subtitleIds.forEach { id -> runCatching { SubtitleFiles.file(this@PlaybackService, id).delete() } }
         }
         stopping = false

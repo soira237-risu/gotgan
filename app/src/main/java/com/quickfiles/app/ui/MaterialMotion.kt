@@ -1,17 +1,19 @@
 package com.quickfiles.app.ui
 
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.TweenSpec
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.material3.MotionScheme
 import com.quickfiles.app.storage.StorageLocation
 
 /** M3 easing/duration tokens; Compose supplies the system duration scale, springs included.
  * https://github.com/material-components/material-components-android/blob/master/docs/theming/Motion.md
- * The pinned Compose Material3 1.4.0 exposes MotionScheme only internally.
+ * Springs come from the Material 3 Expressive motion scheme (the same one GotganTheme hands to MaterialExpressiveTheme),
+ * so the app's own transitions and the Material components move alike.
  */
 internal object MaterialMotion {
+    private val scheme = MotionScheme.expressive()
     private val standard = CubicBezierEasing(.2f, 0f, 0f, 1f)
     private val decelerate = CubicBezierEasing(0f, 0f, 0f, 1f)
     private val accelerate = CubicBezierEasing(.3f, 0f, 1f, 1f)
@@ -41,11 +43,14 @@ internal object MaterialMotion {
     fun <T> pageTurn(): TweenSpec<T> = tween(250, easing = accelerate)
     /** Thumbnail cross-fade over the file-type icon (coil takes plain milliseconds). */
     const val THUMBNAIL_FADE_MS = 200
-    /** Floating glass that changes size or position: sheets, dock, mini player. Carries release velocity. */
-    fun <T> spatial(): SpringSpec<T> = spring(dampingRatio = .9f, stiffness = 700f)
-    fun <T> spatialFast(): SpringSpec<T> = spring(dampingRatio = .9f, stiffness = 1400f)
+    /** Floating glass that changes size or position: sheets, dock, mini player. Carries release velocity. Settles with a slight overshoot. */
+    fun <T> spatial(): FiniteAnimationSpec<T> = scheme.defaultSpatialSpec()
+    /** Small parts: icons, pills, button shapes. Bounces visibly. */
+    fun <T> spatialFast(): FiniteAnimationSpec<T> = scheme.fastSpatialSpec()
+    /** Whole screens returning to place: folders, viewers and full panels after a cancelled back gesture. */
+    fun <T> spatialSlow(): FiniteAnimationSpec<T> = scheme.slowSpatialSpec()
     /** Opacity and colour; no overshoot. */
-    fun <T> effects(): SpringSpec<T> = spring(dampingRatio = 1f, stiffness = 1600f)
+    fun <T> effects(): FiniteAnimationSpec<T> = scheme.defaultEffectsSpec()
 }
 
 internal enum class FolderMotion(val direction: Int) { NONE(0), FORWARD(1), BACKWARD(-1), REPLACE(0) }
@@ -69,4 +74,16 @@ internal fun folderMotion(from: StorageLocation?, to: StorageLocation?): FolderM
     from.path.isEmpty() || to.path.startsWith(from.path + "/") -> FolderMotion.FORWARD
     to.path.isEmpty() || from.path.startsWith(to.path + "/") -> FolderMotion.BACKWARD
     else -> FolderMotion.REPLACE
+}
+
+/**
+ * Pop-up menus keep the Standard motion scheme: an Expressive spring makes a menu overshoot and finish past 200 ms, and a
+ * menu must be in place within 200 ms of the tap (UiControlsDeviceTest#standardMenuGeometrySettlesWithin200ms).
+ */
+@androidx.compose.runtime.Composable
+internal fun StandardDropdownMenu(expanded: Boolean, onDismissRequest: () -> Unit,
+    content: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    androidx.compose.material3.MaterialTheme(motionScheme = MotionScheme.standard()) {
+        androidx.compose.material3.DropdownMenu(expanded, onDismissRequest, content = content)
+    }
 }

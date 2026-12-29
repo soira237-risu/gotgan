@@ -41,7 +41,18 @@ class StorageDataSource(private val graph: AppGraph) : BaseDataSource(true) {
         reader = graph.scope.launch(retryBudget) {
             var stream: ReadHandle? = null
             try {
-                stream = opener.open(graph.repository.provider(location.sourceId), location, dataSpec.position)
+                // Server media already kept offline play directly from disk, even without network.
+                if (!isDeviceSource(location.sourceId)) graph.repository.offline.ensureLoaded()
+                val kept = if (isDeviceSource(location.sourceId)) null else graph.repository.offline.copyOf(location)
+                if (kept != null && kept.file.isFile) {
+                    val fileStream = java.io.FileInputStream(kept.file)
+                    try {
+                        fileStream.channel.position(dataSpec.position)
+                        stream = ReadHandle(fileStream, (kept.file.length() - dataSpec.position).coerceAtLeast(0))
+                    } catch (failure: Exception) { fileStream.close(); throw failure }
+                } else {
+                    stream = opener.open(graph.repository.provider(location.sourceId), location, dataSpec.position)
+                }
                 ready.complete(stream)
                 awaitCancellation()
             } catch (e: Exception) { ready.completeExceptionally(e) }

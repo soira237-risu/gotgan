@@ -5,7 +5,9 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
@@ -29,6 +31,7 @@ internal fun PlayerSeekSurface(
     val cancel by rememberUpdatedState(onCancel)
     val tap by rememberUpdatedState(onTap)
     val doubleTap by rememberUpdatedState(onDoubleTap)
+    val haptics = LocalHapticFeedback.current
     Box(modifier.testTag("player-surface").semantics {
         contentDescription = "재생 화면 · 좌우로 밀어 시간 이동"
         onClick("재생 도구 표시 전환") { if (tapsEnabled) tap(); true }
@@ -69,7 +72,10 @@ internal fun PlayerSeekSurface(
                                 drag = start((size.width - leftEdgePx - rightEdgePx).coerceAtLeast(1f)) ?: break
                             }
                             drag?.let {
-                                latest = it.move(change.position.x - previousX, dy > 56.dp.toPx())
+                                val wasFine = latest?.fine == true
+                                val nowFine = dy > 56.dp.toPx()
+                                if (latest != null && nowFine != wasFine) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                latest = it.move(change.position.x - previousX, nowFine)
                                 previousX = change.position.x
                                 change.consume()
                                 preview(latest!!)

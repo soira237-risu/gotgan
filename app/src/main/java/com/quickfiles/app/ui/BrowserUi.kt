@@ -48,6 +48,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import com.quickfiles.app.ui.theme.LocalGlass
 import com.quickfiles.app.ui.theme.glass
 import kotlin.math.roundToInt
@@ -118,7 +119,7 @@ fun ExplorerScreen(model: ExplorerViewModel, hasPermission: Boolean, settingsUna
             if (leave > 0f || dim < 1f || enter < 1f) {
                 launch { animate(dim, 1f, animationSpec = MaterialMotion.state()) { value, _ -> dim = value } }
                 launch { animate(enter, 1f, animationSpec = MaterialMotion.folderEnter()) { value, _ -> enter = value } }
-                animate(leave, 0f, animationSpec = MaterialMotion.spatial()) { value, _ -> leave = value }
+                animate(leave, 0f, animationSpec = MaterialMotion.spatialSlow()) { value, _ -> leave = value }
             }
             return@LaunchedEffect
         }
@@ -150,9 +151,9 @@ fun ExplorerScreen(model: ExplorerViewModel, hasPermission: Boolean, settingsUna
             // A folder change leaves from where the swipe left it and resets the swipe itself.
             val before = model.state.value.location
             model.back()
-            if (model.state.value.location == before) backProgress.animateTo(0f, MaterialMotion.spatial())
+            if (model.state.value.location == before) backProgress.animateTo(0f, MaterialMotion.spatialSlow())
         } catch (cancelled: CancellationException) {
-            backJob = scope.launch { backProgress.animateTo(0f, MaterialMotion.spatial()) }
+            backJob = scope.launch { backProgress.animateTo(0f, MaterialMotion.spatialSlow()) }
             throw cancelled
         } finally {
             predictiveBack = false
@@ -178,7 +179,7 @@ fun ExplorerScreen(model: ExplorerViewModel, hasPermission: Boolean, settingsUna
     }
     FileActions(state, model, command, { command = null })
     state.editor?.let { ConnectionDialog(it, model) }
-    state.handoff?.let { handoff -> AlertDialog(onDismissRequest = {}, title = { Text(handoff.title) }, text = {
+    state.handoff?.let { handoff -> AlertDialog(onDismissRequest = { model.cancelOpenWith() }, title = { Text(handoff.title) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("‘${handoff.name}’을 준비하고 있습니다.")
             val total = handoff.total
@@ -186,8 +187,8 @@ fun ExplorerScreen(model: ExplorerViewModel, hasPermission: Boolean, settingsUna
             else LinearProgressIndicator(Modifier.fillMaxWidth())
             if (handoff.read > 0) Text("${formatBytes(handoff.read)}${total?.let { " / ${formatBytes(it)}" }.orEmpty()}", style = MaterialTheme.typography.bodySmall)
         }
-    }, confirmButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = { model.cancelOpenWith() }, modifier = Modifier.testTag("cancel-open-with")) { Text("취소") } }, modifier = Modifier.testTag("open-with-progress")) }
-    state.notice?.let { message -> AlertDialog(onDismissRequest = { model.notice(null) }, text = { Text(message) }, confirmButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = { model.notice(null) }) { Text("확인") } }) }
+    }, confirmButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { model.cancelOpenWith() }, modifier = Modifier.testTag("cancel-open-with")) { Text("취소") } }, modifier = Modifier.testTag("open-with-progress")) }
+    state.notice?.let { message -> AlertDialog(onDismissRequest = { model.notice(null) }, text = { Text(message) }, confirmButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { model.notice(null) }) { Text("확인") } }) }
 }
 
 /** Folder and app actions shown from the dock's More button. */
@@ -242,18 +243,20 @@ private fun ExplorerHeader(state: ExplorerState, model: ExplorerViewModel, heade
     val meta = when { location == null -> "내 파일을 차곡차곡"; selecting -> "${model.sourceName(location.sourceId)} · ${count}개 중"; location.path.isEmpty() -> "항목 ${count}개"; else -> "${model.sourceName(location.sourceId)} · 항목 ${count}개" }
     // Only "collapsed at all" recomposes; the fraction itself is read in graphicsLayer, so scrolling redraws instead of recomposing.
     val collapsedAtAll by remember(headerState) { derivedStateOf { headerState.collapsedFraction > 0f } }
+    val collapsedHalf by remember(headerState) { derivedStateOf { headerState.collapsedFraction >= .5f } }
+    val largeFont = LocalDensity.current.fontScale >= 1.5f
     Column(Modifier.fillMaxWidth()) {
-        Box(Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
+        Box(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
             if (collapsedAtAll) Box(Modifier.matchParentSize().graphicsLayer { alpha = headerState.collapsedFraction }.glass(glass))
-            Row(Modifier.fillMaxSize().padding(horizontal = if (collapsedAtAll) 2.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = if (collapsedAtAll) 2.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (location != null || state.searchOpen) GlassIconButton(if (selecting || state.searchOpen) Symbols.Close else Symbols.ArrowBackIosNew,
-                    if (selecting) "선택 해제" else "뒤로", { focus.clearFocus(); onBack() }, Modifier.testTag("navigate-up"), iconSize = if (selecting || state.searchOpen) 22.dp else 18.dp)
+                    when { selecting -> "선택 해제"; state.searchOpen -> "검색 닫기"; else -> "뒤로" }, { focus.clearFocus(); onBack() }, Modifier.testTag("navigate-up"), iconSize = if (selecting || state.searchOpen) 22.dp else 18.dp)
                 else Image(painterResource(R.drawable.ic_brand_keepsake), null, Modifier.size(40.dp).clip(MaterialTheme.shapes.small))
-                // Invisible until the large title scrolls away; until then screen readers would read the title twice.
+                // Only one of collapsed/expanded title is exposed to TalkBack at a time.
                 Column(Modifier.weight(1f).padding(horizontal = 8.dp).graphicsLayer { alpha = headerState.collapsedFraction }
-                    .then(if (!collapsedAtAll) Modifier.clearAndSetSemantics {} else Modifier), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    .then(if (!collapsedHalf) Modifier.clearAndSetSemantics {} else Modifier), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!largeFont) Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 when {
                     selecting -> Box(Modifier.height(48.dp).glass(glass).clickable(role = androidx.compose.ui.semantics.Role.Button) { model.selectAll() }.padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
@@ -273,6 +276,8 @@ private fun ExplorerHeader(state: ExplorerState, model: ExplorerViewModel, heade
                 .graphicsLayer { alpha = 1f - headerState.collapsedFraction }.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (state.searchOpen) OutlinedTextField(state.query, model::query, singleLine = true, placeholder = { Text("현재 폴더 검색") }, shape = CircleShape,
                     leadingIcon = { Icon(Symbols.Search, null) },
+                    trailingIcon = if (state.query.isNotEmpty()) ({ IconButton({ model.query("") }) { Icon(Symbols.Close, "검색어 지우기") } }) else null,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).focusRequester(searchFocus).testTag("folder-search").semantics { contentDescription = "현재 폴더 검색" })
                 if (state.searchOpen) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -297,8 +302,8 @@ private fun ExplorerHeader(state: ExplorerState, model: ExplorerViewModel, heade
                             leadingIcon = if (on) ({ Icon(Symbols.Check, null, Modifier.size(18.dp)) }) else null, modifier = Modifier.testTag("search-size-${size.name.lowercase()}"))
                     }
                 }
-                if (!state.searchOpen) Column(Modifier.padding(horizontal = 20.dp)) {
-                    Text(title, style = MaterialTheme.typography.headlineLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (!state.searchOpen) Column(Modifier.padding(horizontal = 20.dp).then(if (collapsedHalf) Modifier.clearAndSetSemantics {} else Modifier)) {
+                    Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (location != null && !selecting) PathChips(location, model)
@@ -321,12 +326,17 @@ private fun PathChips(location: StorageLocation, model: ExplorerViewModel) {
     LaunchedEffect(location) { scroll.scrollTo(scroll.maxValue) }
     Row(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         // A long folder name is capped and ellipsized so one chip never outgrows the screen; the header shows the full name.
+        // Outer touch target stays >=48dp while keeping the compact visual pill inside.
         @Composable fun chip(label: String, current: Boolean, onClick: () -> Unit) {
-            Box(Modifier.heightIn(min = 36.dp).widthIn(max = 220.dp).clip(CircleShape)
-                .background(if (current) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh)
-                .clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-                Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    color = if (current) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(Modifier.heightIn(min = 48.dp).clip(CircleShape)
+                .clickable(role = Role.Button, onClick = onClick)
+                .semantics { selected = current }, contentAlignment = Alignment.Center) {
+                Box(Modifier.heightIn(min = 36.dp).widthIn(max = 220.dp).clip(CircleShape)
+                    .background(if (current) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+                    Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = if (current) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
         chip(model.sourceName(location.sourceId), pieces.isEmpty()) { model.navigate(StorageLocation(location.sourceId)) }
@@ -335,6 +345,17 @@ private fun PathChips(location: StorageLocation, model: ExplorerViewModel) {
             chip(name, index == pieces.lastIndex) { model.navigate(StorageLocation(location.sourceId, pieces.take(index + 1).joinToString("/"))) }
         }
     }
+}
+
+/** List/grid button group: rounded outer ends, tight inner corners that open up fully on the chosen half. */
+internal val VIEW_OUTER_CORNER = 22.dp
+internal val VIEW_INNER_CORNER = 8.dp
+
+/** Width of one list/grid half: the pressed one widens and its neighbour narrows by the same amount, so the group keeps its width. */
+internal fun viewSegmentWidth(pressed: Boolean, otherPressed: Boolean): androidx.compose.ui.unit.Dp = when {
+    pressed && !otherPressed -> 56.dp
+    otherPressed && !pressed -> 44.dp
+    else -> 50.dp
 }
 
 @Composable
@@ -347,41 +368,53 @@ internal fun ViewControls(model: ExplorerViewModel, availableWidth: Float, state
     val gridOn = state?.gridOverride ?: settings.grid
     fun chooseGrid(grid: Boolean) { if (state != null) model.setGrid(grid) else model.updateSettings { it.copy(grid = grid) } }
     @Composable fun capsule(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, icon: ImageVector? = null) {
-        Row(modifier.height(44.dp).glass(glass).clickable(onClick = onClick).padding(start = if (icon != null) 10.dp else 14.dp, end = 14.dp),
+        Row(modifier.heightIn(min = 48.dp).glass(glass).clickable(role = Role.Button, onClick = onClick).padding(start = if (icon != null) 10.dp else 14.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             icon?.let { Icon(it, null, Modifier.size(20.dp)) }
-            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (state != null) Box {
             capsule(state.sort.label, { sortMenu = true }, icon = Symbols.Sort)
-            DropdownMenu(sortMenu, { sortMenu = false }) {
+            StandardDropdownMenu(sortMenu, { sortMenu = false }) {
                 SortOrder.entries.forEach { order -> DropdownMenuItem({ Text(order.label) }, { model.sort(SortSpec(order, state.direction)); sortMenu = false }, modifier = Modifier.semantics { selected = state.sort == order }, leadingIcon = { if (state.sort == order) Icon(Symbols.Check, null) }) }
                 HorizontalDivider()
                 SortDirection.entries.forEach { direction -> DropdownMenuItem({ Text(direction.label) }, { model.sort(SortSpec(state.sort, direction)); sortMenu = false }, modifier = Modifier.semantics { selected = state.direction == direction }, leadingIcon = { if (state.direction == direction) Icon(Symbols.Check, null) }) }
             }
         }
-        // List/grid segmented control: one glass capsule, the current mode on a raised pill.
-        Row(Modifier.height(44.dp).glass(glass).padding(3.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            listOf(false to (Symbols.ViewList to "목록"), true to (Symbols.GridViewFilled to "그리드")).forEach { (grid, info) ->
+        // List/grid as an Expressive connected button group: two glass halves with tight inner corners. The chosen one fills with the
+        // accent and rounds off fully; the pressed one widens a little while its neighbour gives way.
+        val viewPresses = remember { List(2) { androidx.compose.foundation.interaction.MutableInteractionSource() } }
+        val pressed = viewPresses.map { it.collectIsPressedAsState().value }
+        Row(Modifier.height(48.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            listOf(false to (Symbols.ViewList to "목록"), true to (Symbols.GridViewFilled to "그리드")).forEachIndexed { index, (grid, info) ->
                 val on = gridOn == grid
-                Box(Modifier.fillMaxHeight().width(48.dp).clip(CircleShape).then(if (on) Modifier.background(glass.pill, CircleShape) else Modifier)
-                    .selectable(on, role = androidx.compose.ui.semantics.Role.RadioButton) { chooseGrid(grid) }
+                val width by androidx.compose.animation.core.animateDpAsState(viewSegmentWidth(pressed[index], pressed[1 - index]),
+                    MaterialMotion.spatialFast(), label = "view-width")
+                val inner by androidx.compose.animation.core.animateDpAsState(if (on) VIEW_OUTER_CORNER else VIEW_INNER_CORNER,
+                    MaterialMotion.spatialFast(), label = "view-corner")
+                val fill by androidx.compose.animation.animateColorAsState(if (on) MaterialTheme.colorScheme.primary else Color.Transparent,
+                    MaterialMotion.effects(), label = "view-fill")
+                val corner = inner.coerceIn(0.dp, VIEW_OUTER_CORNER)
+                val shape = if (index == 0) androidx.compose.foundation.shape.RoundedCornerShape(VIEW_OUTER_CORNER, corner, corner, VIEW_OUTER_CORNER)
+                    else androidx.compose.foundation.shape.RoundedCornerShape(corner, VIEW_OUTER_CORNER, VIEW_OUTER_CORNER, corner)
+                Box(Modifier.fillMaxHeight().width(width).glass(glass, shape).background(fill, shape).clip(shape)
+                    .selectable(on, viewPresses[index], ripple(), role = androidx.compose.ui.semantics.Role.RadioButton) { chooseGrid(grid) }
                     .semantics { contentDescription = info.second }.testTag(if (grid) "view-grid" else "view-list"), contentAlignment = Alignment.Center) {
                     Icon(if (grid && !on) Symbols.GridView else info.first, null, Modifier.size(20.dp),
-                        tint = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                        tint = if (on) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
         if (gridOn) Box {
             capsule("${settings.density.label} · ${gridColumns(availableWidth, scale, settings.density)}열", { densityMenu = true }, Modifier.testTag("grid-density"))
-            DropdownMenu(densityMenu, { densityMenu = false }) {
+            StandardDropdownMenu(densityMenu, { densityMenu = false }) {
                 GridDensity.entries.forEach { value -> DropdownMenuItem({ Text("${value.label} · ${gridColumns(availableWidth, scale, value)}열") }, { model.updateSettings { it.copy(density = value) }; densityMenu = false }, modifier = Modifier.semantics { selected = settings.density == value }, leadingIcon = { if (settings.density == value) Icon(Symbols.Check, null) }) }
             }
         } else Box {
             capsule(settings.listDensity.label, { densityMenu = true }, Modifier.testTag("list-density"))
-            DropdownMenu(densityMenu, { densityMenu = false }) {
+            StandardDropdownMenu(densityMenu, { densityMenu = false }) {
                 ListDensity.entries.forEach { value -> DropdownMenuItem({ Text(value.label) },
                     { model.updateSettings { it.copy(listDensity = value) }; densityMenu = false },
                     modifier = Modifier.testTag("list-density-${value.name}").semantics { selected = settings.listDensity == value },
@@ -407,38 +440,49 @@ private fun StorageHome(state: ExplorerState, model: ExplorerViewModel, settings
     var details by remember { mutableStateOf<ConnectionProfile?>(null) }
     var volumeDetails by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<ConnectionProfile?>(null) }
+    var phoneSpace by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+    LaunchedEffect(state.hasPermission) {
+        phoneSpace = withContext(Dispatchers.IO) {
+            runCatching {
+                val stat = android.os.StatFs(android.os.Environment.getExternalStorageDirectory().path)
+                val total = stat.totalBytes; val free = stat.availableBytes
+                if (total > 0) free to total else null
+            }.getOrNull()
+        }
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val contentWidth = maxWidth.value - if (settings.grid) 16 else 32
         val columns = if (settings.grid) gridColumns(contentWidth, LocalDensity.current.fontScale, settings.density) else 1
         val edge = if (settings.grid) 8.dp else 16.dp
-        @Composable fun sectionTitle(text: String) = Text(text, Modifier.padding(start = 4.dp, top = 8.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        @Composable fun sectionTitle(text: String) = Text(text, Modifier.padding(start = 4.dp, top = 8.dp).semantics { heading() }, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Column {
             LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize().testTag("storage-home"), contentPadding = PaddingValues(start = edge, end = edge, top = 4.dp, bottom = bottomInset), horizontalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp), verticalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp)) {
-                item(span = { GridItemSpan(maxLineSpan) }) { sectionTitle("저장소") }
-                val sources = listOf(PlaceItem("phone", "휴대폰 저장소", "다운로드 · 사진 · 문서", StorageLocation(LOCAL_SOURCE))) + volumes.map(::volumePlace) + state.profiles.map { PlaceItem(it.id, it.name, it.protocol.label, StorageLocation(it.id), it) } +
+                item(span = { GridItemSpan(maxLineSpan) }, contentType = "header") { sectionTitle("저장소") }
+                val phoneDetail = phoneSpace?.let { (free, total) -> "${formatBytes(free)} 남음 / ${formatBytes(total)}" } ?: "다운로드 · 사진 · 문서"
+                val sources = listOf(PlaceItem("phone", "휴대폰 저장소", phoneDetail, StorageLocation(LOCAL_SOURCE))) + volumes.map(::volumePlace) + state.profiles.map { PlaceItem(it.id, it.name, it.protocol.label, StorageLocation(it.id), it) } +
                     (if (kept.isEmpty()) emptyList() else listOf(PlaceItem(OFFLINE_SOURCE, "기기에 보관한 파일", "${kept.size}개 · ${formatBytes(keptBytes)} · 연결 없이 열기", StorageLocation(OFFLINE_SOURCE)))) +
                     PlaceItem(VAULT_SOURCE, "잠금 보관함", vaultItems?.let { "${it.size}개 · 열림 · 앱을 떠나면 잠깁니다" } ?: "지문이나 화면 잠금으로 열기", StorageLocation(VAULT_SOURCE))
-                items(sources, key = { it.id }) { place -> PlaceCell(place, settings.grid, { model.navigate(place.location!!) }, { place.profile?.let { details = it }; place.volume?.let { volumeDetails = it.sourceId } }, listDensity = settings.listDensity) }
-                item { PlaceCell(PlaceItem("add", "저장소 추가", "WebDAV · SMB · SFTP", null), settings.grid,
+                items(sources, key = { it.id }, contentType = { "place" }) { place -> PlaceCell(place, settings.grid, { model.navigate(place.location!!) }, { place.profile?.let { details = it }; place.volume?.let { volumeDetails = it.sourceId } }, listDensity = settings.listDensity) }
+                item(contentType = "place") { PlaceCell(PlaceItem("add", "저장소 추가", "WebDAV · SMB · SFTP", null), settings.grid,
                     { model.editConnection() }, {}, enabled = state.profilesReady, listDensity = settings.listDensity) }
-                if (!state.hasPermission || settingsUnavailable) item(span = { GridItemSpan(maxLineSpan) }) {
-                    Column { Text("휴대폰 파일을 보려면 접근 권한을 허용해 주세요. NAS는 바로 사용할 수 있습니다.", style = MaterialTheme.typography.bodyMedium); TextButton(shape = MaterialTheme.shapes.small, onClick = onSettings, modifier = Modifier.testTag("storage-permission")) { Text("파일 접근 허용") } }
+                if (!state.hasPermission || settingsUnavailable) item(span = { GridItemSpan(maxLineSpan) }, contentType = "banner") {
+                    Column { Text("휴대폰 파일을 보려면 접근 권한을 허용해 주세요. NAS는 바로 사용할 수 있습니다.", style = MaterialTheme.typography.bodyMedium); TextButton(shapes = capsuleButtonShapes(), onClick = onSettings, modifier = Modifier.testTag("storage-permission")) { Text("파일 접근 허용") } }
                 }
-                if (!state.profilesReady) item(span = { GridItemSpan(maxLineSpan) }) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                state.error?.let { message -> item(span = { GridItemSpan(maxLineSpan) }) { ErrorPanel(message) } }
+                if (!state.profilesReady) item(span = { GridItemSpan(maxLineSpan) }, contentType = "progress") { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                state.error?.let { message -> item(span = { GridItemSpan(maxLineSpan) }, contentType = "error") { ErrorPanel(message) } }
                 listOf("favorite:" to "즐겨찾기", "recent:" to "최근 위치").forEach { (prefix, title) ->
-                    item(span = { GridItemSpan(maxLineSpan) }) { sectionTitle(title) }
+                    item(span = { GridItemSpan(maxLineSpan) }, contentType = "header") { sectionTitle(title) }
                     val section = places.filter { it.key.startsWith(prefix) }.mapNotNull { place -> runCatching { decodeLocation(place.value) }.getOrNull()?.let { PlaceItem(place.key, it.path.substringAfterLast('/').ifEmpty { model.sourceName(it.sourceId) }, "${model.sourceName(it.sourceId)} / ${it.path}", it) } }
-                    if (section.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { Text(if (prefix == "favorite:") "폴더 메뉴에서 즐겨찾기를 추가하세요." else "방문한 폴더가 여기에 표시됩니다.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
-                    items(section, key = { it.id }) { place -> PlaceCell(place, settings.grid, { model.navigate(place.location!!) }, {}, listDensity = settings.listDensity,
+                    if (section.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }, contentType = "empty") { Text(if (prefix == "favorite:") "폴더 메뉴에서 즐겨찾기를 추가하세요." else "방문한 폴더가 여기에 표시됩니다.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+                    items(section, key = { it.id }, contentType = { "place" }) { place -> PlaceCell(place, settings.grid, { model.navigate(place.location!!) }, {}, listDensity = settings.listDensity,
                         remove = { model.forgetPlace(place.id) }) }
                 }
             }
         }
     }
-    details?.let { profile -> AlertDialog(onDismissRequest = { details = null }, title = { Text(profile.name) }, text = { Column { Text(profile.url); Text(profile.username); TextButton(shape = MaterialTheme.shapes.small, onClick = { deleting = profile; details = null }) { Text("연결 삭제") } } }, confirmButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = { details = null; model.editConnection(profile) }) { Text("연결 수정") } }, dismissButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = { details = null }) { Text("닫기") } }) }
+    details?.let { profile -> AlertDialog(onDismissRequest = { details = null }, title = { Text(profile.name) }, text = { Column { Text(profile.url); Text(profile.username); TextButton(shapes = capsuleButtonShapes(), colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error), onClick = { deleting = profile; details = null }) { Text("연결 삭제") } } }, confirmButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { details = null; model.editConnection(profile) }) { Text("연결 수정") } }, dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { details = null }) { Text("닫기") } }) }
     volumeDetails?.let { id -> volumes.firstOrNull { it.sourceId == id }?.let { volume -> VolumeDialog(volume, { volumeDetails = null; model.navigate(StorageLocation(volume.sourceId)) }, { volumeDetails = null }) } ?: run { volumeDetails = null } }
-    deleting?.let { profile -> AlertDialog(onDismissRequest = { deleting = null }, title = { Text("저장된 연결 삭제") }, text = { Text("‘${profile.name}’의 연결 정보와 캐시를 삭제합니다. NAS 파일은 유지됩니다.") }, confirmButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = { model.removeConnection(profile); deleting = null }) { Text("연결 삭제") } }, dismissButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = { deleting = null }) { Text("취소") } }) }
+    deleting?.let { profile -> AlertDialog(onDismissRequest = { deleting = null }, title = { Text("저장된 연결 삭제") }, text = { Text("‘${profile.name}’의 연결 정보와 캐시를 삭제합니다. NAS 파일은 유지됩니다.") }, confirmButton = { TextButton(shapes = capsuleButtonShapes(), colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error), onClick = { model.removeConnection(profile); deleting = null }) { Text("연결 삭제") } }, dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { deleting = null }) { Text("취소") } }) }
 }
 
 @Composable
@@ -458,6 +502,13 @@ internal fun PlaceCell(place: PlaceItem, grid: Boolean, open: () -> Unit, detail
             BoxWithConstraints(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.CenterStart) {
                 if ((place.profile != null || place.volume != null) && maxWidth < 88.dp) {
                     IconButton(onClick = detail, modifier = Modifier.size(48.dp).semantics { contentDescription = "${place.title} 연결 상세" }) { PlaceSymbol(place) }
+                } else if (remove != null && maxWidth < 88.dp) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Box(Modifier.size(32.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape), contentAlignment = Alignment.Center) {
+                            Icon(Symbols.FolderFilled, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                        }
+                        ToolIcon(Symbols.Close, removeLabel, remove)
+                    }
                 } else Row(verticalAlignment = Alignment.CenterVertically) {
                     PlaceSymbol(place); Spacer(Modifier.weight(1f))
                     if (place.profile != null) ToolIcon(Symbols.MoreVert, "${place.title} 연결 상세", detail)
@@ -489,19 +540,19 @@ private fun VolumeDialog(volume: RemovableVolume, open: () -> Unit, close: () ->
     var settingsFailed by remember { mutableStateOf(false) }
     val used = (volume.totalBytes - volume.freeBytes).coerceAtLeast(0)
     AlertDialog(onDismissRequest = close, title = { Text(volume.name) }, text = {
-        Column(Modifier.testTag("volume-details"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).testTag("volume-details"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("${volume.kindLabel} · ${volume.directory.path}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            LinearProgressIndicator({ if (volume.totalBytes > 0) used.toFloat() / volume.totalBytes else 0f }, Modifier.fillMaxWidth())
+            LinearProgressIndicator({ if (volume.totalBytes > 0) used.toFloat() / volume.totalBytes else 0f }, Modifier.fillMaxWidth(), strokeCap = androidx.compose.ui.graphics.StrokeCap.Round)
             Text("${formatBytes(used)} 사용 · ${formatBytes(volume.freeBytes)} 남음 / 전체 ${formatBytes(volume.totalBytes)}")
             if (volume.readOnly) Text("읽기 전용으로 연결되어 파일을 넣거나 지울 수 없습니다.", style = MaterialTheme.typography.bodySmall)
             HorizontalDivider()
             Text("포맷과 안전하게 꺼내기는 Android 시스템만 할 수 있습니다. 아래 버튼으로 저장소 설정을 연 뒤 ‘${volume.name}’을 선택해 진행해 주세요. 포맷하면 저장소의 모든 파일이 지워집니다.", style = MaterialTheme.typography.bodySmall)
-            TextButton(shape = MaterialTheme.shapes.small, modifier = Modifier.testTag("volume-system-settings"),
+            TextButton(shapes = capsuleButtonShapes(), modifier = Modifier.testTag("volume-system-settings"),
                 onClick = { if (RemovableVolumes.openSystemStorageSettings(context)) close() else settingsFailed = true }) { Text("꺼내기 · 포맷 (시스템 설정)") }
             if (settingsFailed) Text("시스템 저장소 설정을 열 수 없습니다. 설정 앱의 ‘저장공간’에서 직접 진행해 주세요.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         }
-    }, confirmButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = open) { Text("열기") } },
-        dismissButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = close) { Text("닫기") } })
+    }, confirmButton = { TextButton(shapes = capsuleButtonShapes(), onClick = open) { Text("열기") } },
+        dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = close) { Text("닫기") } })
 }
 
 @Composable
@@ -530,7 +581,12 @@ private fun FolderStateView(state: ExplorerState, model: ExplorerViewModel, loca
             StateKind.NETWORK -> StateMessage(kind, error, retry, if (kept.isNotEmpty()) StateAction("기기에 보관한 파일", "state-offline") { model.navigate(StorageLocation(OFFLINE_SOURCE)) } else home)
             else -> StateMessage(kind, error, retry, home)
         }
-        state.query.isNotBlank() || state.kind != null || state.date != null || state.size != null -> StateMessage(StateKind.NO_MATCH, "다른 이름으로 다시 찾아보세요. 하위 폴더까지 찾으려면 ‘하위 폴더 포함 검색’을 누르세요.")
+        state.query.isNotBlank() || state.kind != null || state.date != null || state.size != null -> StateMessage(
+            StateKind.NO_MATCH,
+            "다른 이름으로 다시 찾아보세요. 하위 폴더까지 찾으려면 ‘하위 폴더 포함 검색’을 누르세요.",
+            primary = if (!state.searching) StateAction("하위 폴더 포함 검색", "state-recursive-search") { model.recursiveSearch(false) } else null,
+            secondary = StateAction("검색 조건 초기화", "state-clear-search") { model.showSearch(false) },
+        )
         else -> StateMessage(StateKind.EMPTY, if (state.writable) "다른 위치에서 파일을 복사해 오거나 새 폴더를 만들 수 있습니다." else "이 위치에 표시할 파일이 없습니다.",
             if (state.writable) StateAction("새 폴더", "state-new-folder") { onCommand("새 폴더") } else null,
             if (!settings.showHidden) StateAction("숨긴 파일 보기") { model.updateSettings { it.copy(showHidden = true) } } else null)
@@ -546,10 +602,10 @@ private fun FolderContent(state: ExplorerState, model: ExplorerViewModel, onSett
         BoxWithConstraints(Modifier.weight(1f)) {
             val contentWidth = maxWidth.value - if (state.gridOverride ?: settings.grid) 16 else 32
             Column {
-                if (state.searchOpen) TextButton(shape = MaterialTheme.shapes.small, onClick = { model.recursiveSearch(state.searching) }) { Text(if (state.searching) "하위 검색 취소" else "하위 폴더 포함 검색") }
+                if (state.searchOpen) TextButton(shapes = capsuleButtonShapes(), onClick = { model.recursiveSearch(state.searching) }) { Text(if (state.searching) "하위 검색 취소" else "하위 폴더 포함 검색") }
                 if (state.searching) LinearProgressIndicator(Modifier.fillMaxWidth())
                 when {
-                    state.loading -> LoadingState({ model.home() }, grid = state.gridOverride ?: settings.grid)
+                    state.loading -> LoadingState({ model.back() }, grid = state.gridOverride ?: settings.grid)
                     state.error != null || entries.isEmpty() -> FolderStateView(state, model, location, onSettings, onCommand)
                     else -> {
                         if (state.selected.isNotEmpty()) Text("드래그로 선택 · 양쪽 여백으로 스크롤", Modifier.padding(horizontal = 20.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -573,11 +629,14 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
         val anchor = remember { model.currentViewportAnchor() }
         val position = remember { anchor.resolve(entries) }
         val currentEntries by rememberUpdatedState(entries)
+        val currentBottomInset by rememberUpdatedState(bottomInset)
         DisposableEffect(model) { onDispose { model.flushViewport() } }
         val click: (FileEntry) -> Unit = { if (model.state.value.selected.isNotEmpty()) model.select(it) else model.open(it) }
         // A long press that starts selecting answers at once with the system's long-press tick.
         val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
         val selectionStarted: () -> Unit = { haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress) }
+        val selectionPainted: () -> Unit = { haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove) }
+        val configuration = androidx.compose.ui.platform.LocalConfiguration.current
         // The gesture is keyed on the layout alone and reads entries through currentEntries, so a listing that refreshes
         // under the finger (files arriving from a running move, say) no longer cancels a long press or selection stroke.
         if (grid) {
@@ -617,14 +676,18 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
                 selected = { model.state.value.selected },
                 apply = { ids, selecting -> model.paintSelection(ids, selecting, state) },
                 scroll = { grid.scrollBy(it) },
+                bottomInset = { currentBottomInset },
                 started = selectionStarted,
+                painted = selectionPainted,
                 pinch = { scale, centroid ->
                     val item = grid.layoutInfo.visibleItemsInfo.firstOrNull { centroid.x >= it.offset.x && centroid.x < it.offset.x + it.size.width && centroid.y >= it.offset.y && centroid.y < it.offset.y + it.size.height }
                     if (item != null) model.viewport(ViewportAnchor(currentEntries.getOrNull(item.index)?.id, item.index, 0, "pinch"))
-                    scope.launch { model.graph.settings.update { it.copy(density = currentDensity.step(scale < 1f)) } }
+                    val nextDensity = currentDensity.step(scale < 1f)
+                    if (nextDensity != currentDensity) haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                    scope.launch { model.graph.settings.update { it.copy(density = nextDensity) } }
                 })
             LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize().then(gesture).testTag("folder-grid"), state = grid, contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = bottomInset), horizontalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp), verticalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp)) {
-                items(entries, key = { it.id }, contentType = { if (it.isDirectory) "folder" else "file" }) { Box(Modifier.animateItem(fadeInSpec = MaterialMotion.effects(), placementSpec = MaterialMotion.spatial(), fadeOutSpec = MaterialMotion.effects())) { FileCell(it, it.id in state.selected, model, true, state.location?.path?.takeIf { _ -> state.searchResults != null }, square = columns > 1, kept = it.id in kept) { click(it) } } }
+                items(entries, key = { it.id }, contentType = { if (it.isDirectory) "folder" else "file" }) { Box(Modifier.animateItem(fadeInSpec = MaterialMotion.effects(), placementSpec = MaterialMotion.spatial(), fadeOutSpec = MaterialMotion.effects())) { FileCell(it, it.id in state.selected, model, true, state.location?.path?.takeIf { _ -> state.searchResults != null }, selecting = state.selected.isNotEmpty(), square = columns > 1, kept = it.id in kept) { click(it) } } }
             }
         } else {
             val list = remember { LazyListState(position, anchor.offsetFor(layout)) }
@@ -650,7 +713,9 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
                 selected = { model.state.value.selected },
                 apply = { ids, selecting -> model.paintSelection(ids, selecting, state) },
                 scroll = { list.scrollBy(it) },
-                started = selectionStarted)
+                bottomInset = { currentBottomInset },
+                started = selectionStarted,
+                painted = selectionPainted)
             LazyColumn(Modifier.fillMaxSize().then(gesture).testTag("folder-list"), state = list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomInset)) {
                 // Within one folder, renamed, added or removed entries glide and fade instead of jumping; a new folder or filter recreates the list above.
                 items(entries, key = { it.id }, contentType = { if (it.isDirectory) "folder" else "file" }) { Box(Modifier.animateItem(fadeInSpec = MaterialMotion.effects(), placementSpec = MaterialMotion.spatial(), fadeOutSpec = MaterialMotion.effects())) { FileCell(it, it.id in state.selected, model, false, state.location?.path?.takeIf { _ -> state.searchResults != null }, listDensity = settings.listDensity, selecting = state.selected.isNotEmpty(), kept = it.id in kept) { click(it) } } }
@@ -683,7 +748,11 @@ private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewMod
         .background(background.value)
         .border(1.dp, border.value, cardShape)
         .clickable(onClick = open)
-        .semantics { this.selected = selected; stateDescription = if (selected) "선택됨" else "선택 안 됨"; onLongClick("선택") { model.select(entry); true } }
+        .semantics {
+            this.selected = selected
+            if (selecting) stateDescription = if (selected) "선택됨" else "선택 안 됨"
+            onLongClick("선택") { model.select(entry); true }
+        }
     val icon = when { entry.isDirectory -> Symbols.FolderFilled; entry.isImage -> Symbols.Image; entry.isVideo -> Symbols.Movie; entry.isAudio -> Symbols.MusicNote; entry.isPdf -> Symbols.PictureAsPdf; entry.isArchive -> Symbols.FolderZip; else -> Symbols.Draft }
     @Composable fun thumbnail(size: Modifier) {
         Box(size.then(if (entry.isImage) Modifier.onPlaced { tile.coordinates = it }.graphicsLayer { alpha = if (model.flightEntryId == entry.id) 0f else 1f } else Modifier)
@@ -695,7 +764,7 @@ private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewMod
             // Grid tiles mark selection on the thumbnail; list rows use the trailing check instead.
             AnimatedVisibility(selected && grid, modifier = Modifier.align(Alignment.TopEnd),
                 enter = fadeIn(MaterialMotion.settle()) + scaleIn(MaterialMotion.settle(), initialScale = .8f), exit = ExitTransition.None) {
-                Icon(Symbols.CheckCircleFilled, "선택됨", Modifier.background(MaterialTheme.colorScheme.surface, shape).size(24.dp), tint = MaterialTheme.colorScheme.primary)
+                Icon(Symbols.CheckCircleFilled, null, Modifier.background(MaterialTheme.colorScheme.surface, shape).size(24.dp), tint = MaterialTheme.colorScheme.primary)
             }
         }
     }
@@ -704,8 +773,7 @@ private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewMod
         val titleSlot = if (grid) Modifier.height(with(LocalDensity.current) { titleStyle.lineHeight.toDp() }) else Modifier
         val detailSlot = if (grid) Modifier.height(with(LocalDensity.current) { MaterialTheme.typography.bodySmall.lineHeight.toDp() }) else Modifier
         Text(entry.name, modifier = titleSlot, style = titleStyle, minLines = 1, maxLines = if (grid) 1 else 2, overflow = TextOverflow.Ellipsis)
-        val configuration = androidx.compose.ui.platform.LocalConfiguration.current
-        val detail = remember(entry, relativeRoot, configuration, kept) {
+        val detail = remember(entry, relativeRoot, androidx.compose.ui.platform.LocalConfiguration.current, kept) {
             if (relativeRoot != null) entry.location.path.removePrefix(relativeRoot).trimStart('/')
             else listOfNotNull(if (kept) "기기에 보관됨" else null, if (entry.isDirectory) "폴더" else entry.size?.let(::formatBytes), entry.modified?.let(UiDateFormats::formatShortDate)).joinToString(" · ")
         }
@@ -736,16 +804,25 @@ private fun MediaThumbnail(entry: FileEntry, model: ExplorerViewModel, modifier:
             null -> Unit
         }
         val provider = runCatching { model.provider(entry.location.sourceId) }.getOrNull() ?: return@LaunchedEffect
-        val local = provider is com.quickfiles.app.storage.LocalStorageProvider
-        if (!local && !model.graph.unmetered()) return@LaunchedEffect
-        asset = try { model.graph.thumbnailRequests.withPermit { model.graph.mediaThumbnails.thumbnail(provider, entry) } }
-            catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        val local = provider is com.quickfiles.app.storage.FileBackedProvider || isDeviceSource(entry.location.sourceId)
+        val kept = if (local) null else model.graph.repository.offline.copyOf(entry.location)?.takeIf { it.revision.matches(entry.revision) }
+        if (!local && kept == null && !model.graph.unmetered()) return@LaunchedEffect
+        asset = try {
+            val make: suspend () -> java.io.File? = {
+                if (kept != null && kept.file.isFile) {
+                    model.graph.mediaThumbnails.thumbnail(model.graph.repository.offline.provider, entry.copy(location = kept.location))
+                } else {
+                    model.graph.mediaThumbnails.thumbnail(provider, entry)
+                }
+            }
+            if (local || kept != null) make() else model.graph.thumbnailRequests.withPermit { make() }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
     }
     asset?.let { AsyncImage(it, null, imageLoader = model.graph.thumbnailLoader, modifier = modifier, contentScale = ContentScale.Crop) }
 }
 
 @Composable
-internal fun Thumbnail(entry: FileEntry, model: ExplorerViewModel, modifier: Modifier, onImage: ((coil3.Image) -> Unit)? = null) {
+internal fun Thumbnail(entry: FileEntry, model: ExplorerViewModel, modifier: Modifier, contentScale: ContentScale = ContentScale.Crop, onImage: ((coil3.Image) -> Unit)? = null) {
     var asset by remember(entry.id, entry.etag, entry.modified) { mutableStateOf<java.io.File?>(null) }
     LaunchedEffect(entry.id, entry.etag, entry.modified) {
         val local = isDeviceSource(entry.location.sourceId)
@@ -777,15 +854,15 @@ internal fun Thumbnail(entry: FileEntry, model: ExplorerViewModel, modifier: Mod
         // A server photo kept offline is on the phone already, so its original costs no download.
         asset = try {
             val provider = model.provider(entry.location.sourceId)
-            val kept = if (local) null else model.graph.repository.offline.copyOf(entry.location)
+            val kept = if (local) null else model.graph.repository.offline.copyOf(entry.location)?.takeIf { it.revision.matches(entry.revision) }
             val make: suspend () -> java.io.File? = {
                 model.graph.mediaThumbnails.image(provider, entry,
                     fullAllowed = { size -> kept != null || com.quickfiles.app.storage.MediaThumbnails.fullDownloadAllowed(local, model.graph.unmetered(), size) },
-                    original = { kept?.let { ContentCache.Lease(it.file) {} } ?: model.graph.cache.full(provider, entry, IMAGE_LIMIT) })
+                    original = { kept?.let { ContentCache.Lease(it.file) {} } ?: model.graph.cache.full(provider, entry, IMAGE_LIMIT, trustEntry = true) })
             }
             if (local || kept != null) make() else model.graph.thumbnailRequests.withPermit { make() }
         } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
     }
-    asset?.let { AsyncImage(it, null, imageLoader = model.graph.thumbnailLoader, modifier = modifier, contentScale = ContentScale.Crop,
+    asset?.let { AsyncImage(it, null, imageLoader = model.graph.thumbnailLoader, modifier = modifier, contentScale = contentScale,
         onSuccess = onImage?.let { report -> { state -> report(state.result.image) } }) }
 }

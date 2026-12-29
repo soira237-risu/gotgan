@@ -157,7 +157,7 @@ class StorageAnalyzer(
             val byHead = LinkedHashMap<String, MutableList<FileEntry>>()
             for (file in sameSize) {
                 coroutineContext.ensureActive()
-                val head = try { digest(provider, file, 0L, HEAD_BYTES, buffer, sha) } catch (e: StorageException) { continue }
+                val head = try { digest(provider, file, 0L, HEAD_BYTES, buffer, sha) } catch (_: java.io.IOException) { continue }
                 byHead.getOrPut(head) { mutableListOf() } += file
                 hashedBytes += minOf(size, HEAD_BYTES)
                 progress(ScanProgress(hashed, hashedBytes, hashing = true))
@@ -178,7 +178,7 @@ class StorageAnalyzer(
                         val byDigest = LinkedHashMap<String, MutableList<FileEntry>>()
                         for (file in candidatesToHash) {
                             coroutineContext.ensureActive()
-                            val digest = try { digest(provider, file, 0L, Long.MAX_VALUE, buffer, sha) } catch (e: StorageException) { continue }
+                            val digest = try { digest(provider, file, 0L, Long.MAX_VALUE, buffer, sha) } catch (_: java.io.IOException) { continue }
                             hashedBytes += size
                             byDigest.getOrPut(digest) { mutableListOf() } += file
                             progress(ScanProgress(hashed, hashedBytes, hashing = true))
@@ -199,7 +199,7 @@ class StorageAnalyzer(
                                 digest(provider, file, size - HEAD_BYTES, HEAD_BYTES, buffer, sha)
                             } catch (e: StorageException) {
                                 if (e.kind == StorageError.UNSUPPORTED) { tailUnsupported = true; break } else continue
-                            }
+                            } catch (_: java.io.IOException) { continue }
                             byTail.getOrPut(tail) { mutableListOf() } += file
                             hashedBytes += HEAD_BYTES
                             progress(ScanProgress(hashed, hashedBytes, hashing = true))

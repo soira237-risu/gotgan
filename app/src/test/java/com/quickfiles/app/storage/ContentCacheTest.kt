@@ -163,15 +163,74 @@ class ContentCacheTest {
         assertEquals("A changed file is downloaded again", listOf(0L, 0L), bytes.offsets)
         assertEquals(2, stats)
     }
+    @Test fun trustEntrySkipsStatAndReusesDiskCacheAndRecoversOnConflict() = runBlocking {
+        val cache = ContentCache(temp.newFolder()) { 4 * 1024 * 1024L }
+        val provider = BytesProvider(ByteArray(2048) { 9 })
+        val listed = provider.stat(StorageLocation("nas", "gallery-01.jpg"))
+        provider.statCalls = 0
+        // First fetch with trustEntry downloads in 1 openRead with 0 extra stat round-trips.
+        val firstFile = cache.full(provider, listed, trustEntry = true).use { it.file }
+        assertEquals(0, provider.statCalls)
+        assertEquals(listOf(0L), provider.offsets)
+        // Second fetch hits disk cache with 0 stat and 0 openRead calls.
+        cache.full(provider, listed, trustEntry = true).use { assertEquals(firstFile, it.file) }
+        assertEquals(0, provider.statCalls)
+        assertEquals(1, provider.offsets.size)
+        // If server changed behind a stale listing, trustEntry recovers by falling back to stat + fresh fetch.
+        val stale = listed.copy(location = StorageLocation("nas", "gallery-02.jpg"), name = "gallery-02.jpg", etag = "\"stale\"")
+        val recovered = cache.full(provider, stale, trustEntry = true).use { it.file }
+        assertTrue(recovered.exists())
+        assertTrue("Fallback must stat the server to get the current version", provider.statCalls >= 2)
+    }
+    /** A server that refuses the listed version once although the file is unchanged must not leave the retry waiting on its own lock. */
+    @Test fun trustEntryRecoversWhenTheSameVersionIsRefusedOnce() = runBlocking {
+        val bytes = BytesProvider(ByteArray(2048) { 9 })
+        var refusals = 1
+        val provider = object : StorageProvider by bytes {
+            override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle {
+                if (refusals-- > 0) throw StorageException(StorageError.CONFLICT, "precondition failed")
+                return bytes.openRead(location, offset, expected)
+            }
+        }
+        val cache = ContentCache(temp.newFolder()) { 4 * 1024 * 1024L }
+        val listed = provider.stat(StorageLocation("nas", "photo.jpg"))
+        val size = kotlinx.coroutines.withTimeout(10_000) { cache.full(provider, listed, trustEntry = true).use { it.file.length() } }
+        assertEquals(2048L, size)
+    }
+    /** A kept copy opens at once while it is the listed version, is passed over once the server has a newer one, and still opens offline. */
+    @Test fun trustEntryUsesAKeptCopyOnlyForItsOwnVersionOrOffline() = runBlocking {
+        val bytes = BytesProvider(ByteArray(2048) { 9 })
+        var online = true
+        val provider = object : StorageProvider by bytes {
+            override suspend fun stat(location: StorageLocation) = if (online) bytes.stat(location) else throw StorageException(StorageError.NETWORK, "offline")
+        }
+        val location = StorageLocation("nas", "photo.jpg")
+        val listed = provider.stat(location)
+        val copy = temp.newFile("kept.jpg").apply { writeBytes(ByteArray(10)) }
+        val cache = ContentCache(temp.newFolder(), { KeptFile(location, listed.revision, copy, 0L) }) { 4 * 1024 * 1024L }
+        bytes.statCalls = 0
+        assertEquals(copy, cache.full(provider, listed, trustEntry = true).use { it.file })
+        assertEquals("The listed version is kept: no request", 0, bytes.statCalls)
+        bytes.version++
+        val newer = provider.stat(location)
+        assertEquals("A newer version is downloaded", 2048L, cache.full(provider, newer, trustEntry = true).use { it.file.length() })
+        bytes.version++
+        val newest = provider.stat(location); online = false
+        assertEquals("Unreachable: the kept copy still opens", copy, cache.full(provider, newest, trustEntry = true).use { it.file })
+    }
     private class BytesProvider(val bytes: ByteArray) : StorageProvider {
-        var version = 1; var noRange = false; val offsets = mutableListOf<Long>()
+        var version = 1; var noRange = false; var statCalls = 0; val offsets = mutableListOf<Long>()
         override suspend fun list(location: StorageLocation) = emptyList<FileEntry>()
-        override suspend fun stat(location: StorageLocation) = FileEntry(location, location.path.substringAfterLast('/'), false, bytes.size.toLong(), version.toLong(), "\"$version\"")
+        override suspend fun stat(location: StorageLocation): FileEntry {
+            statCalls++
+            return FileEntry(location, location.path.substringAfterLast('/'), false, bytes.size.toLong(), version.toLong(), "\"$version\"")
+        }
         override suspend fun openRead(location: StorageLocation) = openRead(location, 0, null)
         override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle {
             offsets += offset
             if (noRange && offset > 0) throw StorageException(StorageError.UNSUPPORTED, "no range")
-            if (expected != null && !expected.matches(stat(location).revision)) throw StorageException(StorageError.CONFLICT, "changed")
+            val current = FileEntry(location, location.path.substringAfterLast('/'), false, bytes.size.toLong(), version.toLong(), "\"$version\"")
+            if (expected != null && !expected.matches(current.revision)) throw StorageException(StorageError.CONFLICT, "changed")
             return ReadHandle(ByteArrayInputStream(bytes, offset.toInt(), bytes.size - offset.toInt()), bytes.size - offset)
         }
     }

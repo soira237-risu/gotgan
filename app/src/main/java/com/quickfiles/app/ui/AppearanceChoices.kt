@@ -9,6 +9,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
@@ -25,15 +26,17 @@ import com.quickfiles.app.ui.theme.themeColors
 internal fun ColorThemeChoices(selected: ColorTheme, choose: (ColorTheme) -> Unit) {
     val dark = LocalThemeExtras.current.dark
     val context = LocalContext.current
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
     // Wallpaper colours exist from Android 12; older devices never offer the choice.
-    val themes = ColorTheme.entries.filter { it != ColorTheme.DYNAMIC || dynamicColorAvailable() }
+    val themes = remember { ColorTheme.entries.filter { it != ColorTheme.DYNAMIC || dynamicColorAvailable() } }
+    val previews = remember(dark, context, configuration) { themes.associateWith { themeColors(context, dark, it) } }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         val columns = if (maxWidth >= 320.dp && LocalDensity.current.fontScale < 1.5f) 2 else 1
         Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            themes.chunked(columns).forEach { themes ->
+            themes.chunked(columns).forEach { rowThemes ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    themes.forEach { theme ->
-                        val preview = themeColors(context, dark, theme)
+                    rowThemes.forEach { theme ->
+                        val preview = previews.getValue(theme)
                         val active = selected == theme
                         Surface(shape = MaterialTheme.shapes.medium, color = preview.surfaceContainerLow,
                             border = BorderStroke(if (active) 2.dp else 1.dp, if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),

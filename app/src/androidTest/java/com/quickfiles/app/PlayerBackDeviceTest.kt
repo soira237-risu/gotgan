@@ -58,9 +58,9 @@ class PlayerBackDeviceTest {
                 compose.waitUntil(15_000) { player.hasWindowFocus() && graph.playback.state.value.playing }
                 instrumentation.runOnMainSync {
                     val visible = player.getSystemService(android.app.ActivityManager::class.java).appTasks.filter {
-                        it.taskInfo.baseIntent.flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS == 0
+                        it.taskInfo!!.baseIntent.flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS == 0
                     }
-                    assertEquals("Only the fullscreen viewer appears in Recents", listOf(player.taskId), visible.map { it.taskInfo.taskId })
+                    assertEquals("Only the fullscreen viewer appears in Recents", listOf(player.taskId), visible.map { it.taskInfo!!.taskId })
                 }
                 val footer = compose.onNodeWithTag("player-footer").fetchSemanticsNode().boundsInRoot
                 val transport = compose.onNodeWithTag("player-transport").fetchSemanticsNode().boundsInRoot
@@ -98,7 +98,7 @@ class PlayerBackDeviceTest {
                     android.os.SystemClock.sleep(900)
                     capture("recents-player.png")
                     instrumentation.runOnMainSync {
-                        player.getSystemService(android.app.ActivityManager::class.java).appTasks.single { it.taskInfo.taskId == player.taskId }.moveToFront()
+                        player.getSystemService(android.app.ActivityManager::class.java).appTasks.single { it.taskInfo!!.taskId == player.taskId }.moveToFront()
                     }
                     compose.waitUntil(10_000) { player.hasWindowFocus() }
                     if (compose.onAllNodesWithTag("player-back").fetchSemanticsNodes().isEmpty()) {
@@ -111,7 +111,7 @@ class PlayerBackDeviceTest {
                     compose.waitUntil(10_000) { !player.hasWindowFocus() }
                     instrumentation.runOnMainSync {
                         player.getSystemService(android.app.ActivityManager::class.java).appTasks
-                            .single { it.taskInfo.taskId == player.taskId }.moveToFront()
+                            .single { it.taskInfo!!.taskId == player.taskId }.moveToFront()
                     }
                 } else if (mode == "system-after-pip") {
                     compose.onNodeWithTag("player-pip").performClick()
@@ -119,7 +119,7 @@ class PlayerBackDeviceTest {
                     compose.waitUntil(10_000) { compose.activity.hasWindowFocus() }
                     val evidenceDir = File(video.parentFile, "navigation-evidence").apply { mkdirs() }
                     val taskDump = compose.activity.getSystemService(android.app.ActivityManager::class.java).appTasks.map { task ->
-                        val info = task.taskInfo
+                        val info = task.taskInfo ?: return@map "task=<finished>"
                         "task=${info.taskId} flags=0x${Integer.toHexString(info.baseIntent.flags)} base=${info.baseIntent.component?.flattenToString()} top=${info.topActivity?.flattenToString()}"
                     }
                     instrumentation.uiAutomation.takeScreenshot().let { bitmap ->
@@ -132,9 +132,9 @@ class PlayerBackDeviceTest {
                     }
                     instrumentation.runOnMainSync {
                         val visible = compose.activity.getSystemService(android.app.ActivityManager::class.java).appTasks.filter {
-                            it.taskInfo.baseIntent.flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS == 0
+                            it.taskInfo!!.baseIntent.flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS == 0
                         }
-                        assertEquals("PiP leaves one browser card" + System.lineSeparator() + taskDump.joinToString(System.lineSeparator()), listOf(compose.activity.taskId), visible.map { it.taskInfo.taskId })
+                        assertEquals("PiP leaves one browser card" + System.lineSeparator() + taskDump.joinToString(System.lineSeparator()), listOf(compose.activity.taskId), visible.map { it.taskInfo!!.taskId })
                     }
                     instrumentation.runOnMainSync { compose.activity.startActivity(Intent(compose.activity, PlayerActivity::class.java)) }
                 }
@@ -152,9 +152,9 @@ class PlayerBackDeviceTest {
                 compose.onNodeWithTag("folder-list").assertIsDisplayed()
                 instrumentation.runOnMainSync {
                     val visible = compose.activity.getSystemService(android.app.ActivityManager::class.java).appTasks.filter {
-                        it.taskInfo.baseIntent.flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS == 0
+                        it.taskInfo!!.baseIntent.flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS == 0
                     }
-                    assertEquals(listOf(compose.activity.taskId), visible.map { it.taskInfo.taskId })
+                    assertEquals(listOf(compose.activity.taskId), visible.map { it.taskInfo!!.taskId })
                 }
                 compose.runOnIdle {
                     assertSame(model, ViewModelProvider(compose.activity).get("A", ExplorerViewModel::class.java))

@@ -29,11 +29,13 @@ object MediaRecents {
             putInt(android.content.ContentResolver.QUERY_ARG_LIMIT, limit * 2)
         }
         val found = mutableListOf<FileEntry>()
+        val seen = HashSet<String>()
         context.contentResolver.query(uri, columns, args, null)?.use { c ->
             val path = c.getColumnIndexOrThrow(columns[0]); val name = c.getColumnIndexOrThrow(columns[1])
             val size = c.getColumnIndexOrThrow(columns[2]); val modified = c.getColumnIndexOrThrow(columns[3])
             while (c.moveToNext() && found.size < limit) {
-                toEntry(c.getString(path), c.getString(name), if (c.isNull(size)) null else c.getLong(size), if (c.isNull(modified)) null else c.getLong(modified))?.let(found::add)
+                toEntry(c.getString(path), c.getString(name), if (c.isNull(size)) null else c.getLong(size), if (c.isNull(modified)) null else c.getLong(modified))
+                    ?.takeIf { seen.add(it.id) }?.let(found::add)
             }
         }
         found

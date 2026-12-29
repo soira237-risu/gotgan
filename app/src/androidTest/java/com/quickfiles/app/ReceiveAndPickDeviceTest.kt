@@ -76,7 +76,9 @@ class ReceiveAndPickDeviceTest {
                 val model = model(scenario)
                 Thread.sleep(2_000)
                 assertNull("Gotgan's own files must not open as a received file", model.state.value.preview?.takeIf { it.entry.location.sourceId == INBOX_SOURCE })
-                assertEquals(before, graph.repository.inbox.root.list()?.toSet().orEmpty())
+                // No received copy may appear. Batches an earlier run left behind may vanish meanwhile: a fresh process
+                // drops unclaimed batches from before its launch (Inbox.cleanup), while a copy made now would survive it.
+                assertEquals(emptySet<String>(), graph.repository.inbox.root.list()?.toSet().orEmpty() - before)
             }
         } finally { file.parentFile!!.deleteRecursively() }
     }

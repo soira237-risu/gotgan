@@ -2,9 +2,8 @@ import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
-    id("org.jetbrains.kotlin.kapt")
+    alias(libs.plugins.ksp)
 }
 
 // Release key: CI passes GOTGAN_KEYSTORE_* environment variables (README "Release signing");
@@ -25,8 +24,9 @@ val testsReleaseBuild = providers.gradleProperty("testBuildType").orNull == "rel
 
 android {
     namespace = "com.quickfiles.app"
-    compileSdk = 36
-    buildToolsVersion = "35.0.0"
+    // Compose 1.13 (BOM 2026.12) needs the 37.1 platform; targetSdk stays on 36.
+    compileSdk { version = release(37) { minorApiLevel = 1 } }
+    buildToolsVersion = "37.0.0"
     testBuildType = if (testsReleaseBuild) "release" else "debug"
 
     defaultConfig {
@@ -34,8 +34,8 @@ android {
         minSdk = 30
         targetSdk = 36
         // The release workflow derives both from the vX.Y.Z tag; local builds use the defaults, raised with each release.
-        versionCode = providers.gradleProperty("gotgan.versionCode").map(String::toInt).getOrElse(10100)
-        versionName = providers.gradleProperty("gotgan.versionName").getOrElse("1.1.0")
+        versionCode = providers.gradleProperty("gotgan.versionCode").map(String::toInt).getOrElse(10200)
+        versionName = providers.gradleProperty("gotgan.versionName").getOrElse("1.2.0")
         testInstrumentationRunner = "com.quickfiles.app.GotganTestRunner"
     }
 
@@ -69,11 +69,11 @@ android {
 }
 
 // Room writes each schema version to app/schemas (committed); migration tests read them on the host and on devices.
-kapt {
-    arguments { arg("room.schemaLocation", "$projectDir/schemas") }
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
-android.sourceSets.getByName("androidTest").assets.srcDir("$projectDir/schemas")
-android.sourceSets.getByName("test").resources.srcDir("$projectDir/schemas")
+android.sourceSets.getByName("androidTest").assets.directories.add("$projectDir/schemas")
+android.sourceSets.getByName("test").resources.directories.add("$projectDir/schemas")
 
 kotlin {
     compilerOptions {
@@ -98,7 +98,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.room.runtime)
     implementation(libs.room.ktx)
-    kapt(libs.room.compiler)
+    ksp(libs.room.compiler)
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.session)
     implementation(libs.media3.ui)

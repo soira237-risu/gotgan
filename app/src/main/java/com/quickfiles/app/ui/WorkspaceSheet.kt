@@ -19,11 +19,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.dismiss
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -32,6 +35,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import com.quickfiles.app.ui.theme.GlassLevel
 import com.quickfiles.app.ui.theme.LocalGlass
+import com.quickfiles.app.ui.theme.LocalThemeExtras
 import com.quickfiles.app.ui.theme.glass
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -74,18 +78,22 @@ internal fun WorkspaceSheet(title: String, onDismissRequest: () -> Unit, content
     }
     Dialog({ close() }, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         val view = LocalView.current
+        val light = !LocalThemeExtras.current.dark
         SideEffect {
             (view.parent as? DialogWindowProvider)?.window?.apply {
                 setWindowAnimations(0)
                 setDimAmount(0f)
+                androidx.core.view.WindowCompat.getInsetsController(this, view).apply {
+                    isAppearanceLightStatusBars = light; isAppearanceLightNavigationBars = light
+                }
             }
         }
         val density = LocalDensity.current
         LaunchedEffect(travel > 0f) { if (travel > 0f && !closing) reveal.animateTo(1f, MaterialMotion.spatial()) }
         val dismissDistance = with(density) { 56.dp.toPx() }
         val dismissVelocity = with(density) { 1200.dp.toPx() }
-        // Below the 8dp inset plus room for the navigation bar, so the sheet starts fully out of view.
-        val below = with(density) { 56.dp.toPx() }
+        // The hidden sheet sits this far past the window's bottom edge, so its shadow never peeks above it.
+        val shadowRoom = with(density) { 16.dp.toPx() }
         Box(Modifier.fillMaxSize()) {
             Box(Modifier.matchParentSize().graphicsLayer { alpha = reveal.value.coerceIn(0f, 1f) }
                 .background(Color.Black.copy(alpha = .32f))
@@ -93,7 +101,9 @@ internal fun WorkspaceSheet(title: String, onDismissRequest: () -> Unit, content
             Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding(), contentAlignment = Alignment.BottomCenter) {
                 // Floating thick glass sheet, inset 8dp from the screen edges.
                 Box(modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(8.dp)
-                    .onSizeChanged { travel = it.height + below }
+                    // Measured to the window's bottom edge rather than from the navigation bar inset: the dialog
+                    // receives its insets a frame late, and the hidden position must not move when they arrive.
+                    .onGloballyPositioned { travel = it.findRootCoordinates().size.height - it.positionInRoot().y + shadowRoom }
                     .graphicsLayer {
                         // Hidden until measured so the first frame never shows it resting before it rises.
                         alpha = if (travel > 0f) 1f else 0f
@@ -117,9 +127,9 @@ internal fun WorkspaceSheet(title: String, onDismissRequest: () -> Unit, content
                                 })) {
                         Box(Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp, bottom = 4.dp)
                             .width(38.dp).height(5.dp).background(MaterialTheme.colorScheme.outline.copy(alpha = .45f), RoundedCornerShape(50)))
-                        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
-                            GlassIconButton(Symbols.Close, "$title 닫기", { close() }, size = 44.dp, iconSize = 20.dp)
+                        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
+                            GlassIconButton(Symbols.Close, "$title 닫기", { close() }, size = 48.dp, iconSize = 20.dp)
                         }
                         }
                         content()

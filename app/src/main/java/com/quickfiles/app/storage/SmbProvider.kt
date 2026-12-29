@@ -167,7 +167,7 @@ class SmbProvider(
             catch (e: Exception) {
                 // A dropped connection (sleep, network change) is retried once on a fresh one.
                 if (attempt == 1 || current.isConnected) throw mapped(e)
-                close()
+                connecting.withLock { if (share === current) close() }
             }
         }
         error("unreachable")

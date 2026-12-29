@@ -38,6 +38,11 @@ adb install -r -t -g app/build/outputs/apk/androidTest/debug/app-debug-androidTe
 adb shell appops set $pkg MANAGE_EXTERNAL_STORAGE allow
 adb shell pm grant $pkg android.permission.POST_NOTIFICATIONS 2>/dev/null || true
 
+# On a real phone the tests run inside the user's own installed app: keep its tabs, workspace and recent places as they
+# were (GotganTestRunner restores them, and refuses to start while the user has file operations running). Emulators skip it.
+protect=()
+qemu=$(adb shell 'getprop ro.kernel.qemu; getprop ro.boot.qemu' 2>/dev/null | tr -d '\r' | grep -c '^1$')
+(( qemu == 0 )) && protect=(-e protectUserState true) && echo "Real device: protecting the user's app state"
 adb logcat -c 2>/dev/null || true
 adb logcat -v threadtime > "$out/logcat.txt" 2>&1 &
 logcat_pid=$!
@@ -50,7 +55,7 @@ for cls in $classes; do
   log="$out/${cls//#/_}.txt"
   echo "::group::$cls"
   start=$(date +%s)
-  timeout --kill-after=10 "$limit" adb shell am instrument -w -r -e class "$pkg.$cls" "$runner" > "$log" 2>&1
+  timeout --kill-after=10 "$limit" adb shell am instrument -w -r "${protect[@]}" -e class "$pkg.$cls" "$runner" > "$log" 2>&1
   code=$?
   took=$(( $(date +%s) - start ))
   if (( code == 124 || code == 137 )); then

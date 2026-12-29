@@ -48,7 +48,7 @@ internal fun CrashReportsSection(log: CrashLog) {
         }
         if (list.isNotEmpty()) {
             GroupDivider()
-            TextButton({ confirmClear = true }, Modifier.testTag("crash-clear"), shape = MaterialTheme.shapes.small) { Text("오류 기록 모두 삭제") }
+            TextButton({ confirmClear = true }, capsuleButtonShapes(), Modifier.testTag("crash-clear")) { Text("오류 기록 모두 삭제") }
         }
     }
     open?.let { report -> CrashReportDialog(log, report, onDismiss = { open = null }, onDelete = {
@@ -56,11 +56,11 @@ internal fun CrashReportsSection(log: CrashLog) {
     }) }
     if (confirmClear) AlertDialog(onDismissRequest = { confirmClear = false }, title = { Text("오류 기록 ${list.size}건 삭제") },
         text = { Text("이 기기에 저장된 오류 기록을 모두 지웁니다. 되돌릴 수 없습니다.") },
-        confirmButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = {
+        confirmButton = { TextButton(shapes = capsuleButtonShapes(), colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error), onClick = {
             confirmClear = false
             scope.launch { withContext(Dispatchers.IO) { runCatching { log.clear() } }; version++ }
         }) { Text("삭제") } },
-        dismissButton = { TextButton(shape = MaterialTheme.shapes.small, onClick = { confirmClear = false }) { Text("취소") } })
+        dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { confirmClear = false }) { Text("취소") } })
 }
 
 @Composable
@@ -76,7 +76,7 @@ private fun CrashReportDialog(log: CrashLog, report: CrashLog.Report, onDismiss:
             }
         }
     }, confirmButton = {
-        TextButton(shape = MaterialTheme.shapes.small, enabled = text != null, onClick = {
+        TextButton(shapes = capsuleButtonShapes(), enabled = text != null, onClick = {
             val body = text ?: return@TextButton
             val send = Intent(Intent.ACTION_SEND).setType("text/plain")
                 .putExtra(Intent.EXTRA_SUBJECT, "곳간 오류 기록 ${report.name}").putExtra(Intent.EXTRA_TEXT, body)
@@ -84,8 +84,8 @@ private fun CrashReportDialog(log: CrashLog, report: CrashLog.Report, onDismiss:
         }) { Text("공유") }
     }, dismissButton = {
         Row {
-            TextButton(shape = MaterialTheme.shapes.small, onClick = onDelete, modifier = Modifier.testTag("crash-delete")) { Text("삭제") }
-            TextButton(shape = MaterialTheme.shapes.small, onClick = onDismiss) { Text("닫기") }
+            TextButton(shapes = capsuleButtonShapes(), colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error), onClick = onDelete, modifier = Modifier.testTag("crash-delete")) { Text("삭제") }
+            TextButton(shapes = capsuleButtonShapes(), onClick = onDismiss) { Text("닫기") }
         }
     })
 }

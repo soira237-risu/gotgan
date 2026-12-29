@@ -89,7 +89,9 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val graph = AppGraph.get(applicationContext); graph.ready.await()
         val queued = graph.backups.load().filter { it.enabled }.mapNotNull { rule -> runCatching { graph.backups.run(graph.operations, rule) }.getOrNull() }
         if (queued.isEmpty()) return Result.success()
-        setForeground(getForegroundInfo())
+        // Periodic background work on Android 12+ may not be permitted to promote to a dataSync foreground service;
+        // continue draining the queued backup tasks within WorkManager's execution window instead of stranding them in QUEUED.
+        runCatching { setForeground(getForegroundInfo()) }
         val throttle = ProgressThrottle()
         graph.operations.drain { task -> if (throttle.allow(task.id, task.state)) applicationContext.getSystemService(NotificationManager::class.java).notify(TransferScheduler.NOTIFICATION, TransferScheduler.notification(applicationContext, task)) }
         return Result.success()
