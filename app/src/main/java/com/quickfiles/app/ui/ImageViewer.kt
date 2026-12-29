@@ -1,5 +1,7 @@
 package com.quickfiles.app.ui
 
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import com.quickfiles.app.ui.icons.Symbols
 import android.app.Activity
 import android.content.Context
@@ -35,13 +37,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.takeOrElse
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
@@ -132,6 +132,7 @@ internal fun AnimatedAssetImage(asset: Any, model: ExplorerViewModel, modifier: 
     val entrance = remember(asset) { androidx.compose.animation.core.Animatable(if (enterFrom != 0f) 0f else 1f) }
     var pan by remember(asset) { mutableStateOf(Offset.Zero) }
     // 0..1 while pulling a fitted image down to close: it shrinks and the viewer fades with it.
+    val haptics = LocalHapticFeedback.current
     var pull by remember(asset) { mutableFloatStateOf(0f) }
     var dimensions by remember(asset) { mutableStateOf(Size.Zero) }
     var error by remember(asset) { mutableStateOf(false) }
@@ -203,6 +204,7 @@ internal fun AnimatedAssetImage(asset: Any, model: ExplorerViewModel, modifier: 
                 var dragging = false
                 var multiTouch = false
                 // A fitted single-finger stroke commits to one axis: down closes the viewer, sideways turns the page.
+                var armed = false
                 var vertical: Boolean? = null
                 val startedAtFit = zoom <= 1.01f
                 do {
@@ -236,6 +238,9 @@ internal fun AnimatedAssetImage(asset: Any, model: ExplorerViewModel, modifier: 
                             }
                             if (vertical == true) {
                                 pan = Offset(0f, movement.y.coerceAtLeast(0f))
+                                // A tick where letting go starts to close the viewer.
+                                val past = movement.y >= 120f * density
+                                if (past != armed) { armed = past; if (past) haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) }
                                 pull = (movement.y / (size.height * .5f)).coerceIn(0f, 1f)
                                 dismissDrag?.invoke(pull)
                             } else if (vertical == false) {
@@ -576,7 +581,6 @@ private fun ImageSystemBars(immersive: Boolean) {
 internal fun ViewerTrashAction(preview: PreviewState, model: ExplorerViewModel, overMedia: Boolean = false, plain: Boolean = false) {
     val state by model.state.collectAsStateWithLifecycle()
     val volumes by model.volumes.collectAsStateWithLifecycle()
-    var confirm by remember(preview.entry.id) { mutableStateOf(false) }
     var submitting by remember(preview.entry.id) { mutableStateOf(false) }
     val sourceId = preview.entry.location.sourceId
     val sourceWritable = when {
@@ -586,23 +590,20 @@ internal fun ViewerTrashAction(preview: PreviewState, model: ExplorerViewModel, 
         else -> preview.entry.revision.strongEtag != null
     }
     val canTrash = sourceWritable && preview.entry.accessError == null
+    // No question first: the viewer closes and the snackbar offers to undo.
+    val trash = {
+        submitting = true
+        model.enqueue("TRASH", listOf(preview.entry.location), destination = null,
+            onQueued = { model.closePreview() }, onFinished = { submitting = false }, preserveSelection = true)
+    }
     when {
-        plain -> IconButton(onClick = { confirm = true }, enabled = canTrash && !submitting, modifier = Modifier.size(48.dp).testTag("viewer-trash")) {
+        plain -> IconButton(onClick = trash, enabled = canTrash && !submitting, modifier = Modifier.size(48.dp).testTag("viewer-trash")) {
             Icon(Symbols.Delete, "휴지통으로 이동", Modifier.size(22.dp), tint = if (canTrash) Color.White else Color.White.copy(alpha = .38f))
         }
-        overMedia -> GlassIconButton(Symbols.Delete, "휴지통으로 이동", { confirm = true }, Modifier.testTag("viewer-trash"),
+        overMedia -> GlassIconButton(Symbols.Delete, "휴지통으로 이동", trash, Modifier.testTag("viewer-trash"),
             enabled = canTrash && !submitting, colors = MediaGlass, tint = Color.White)
-        else -> ToolIcon(Symbols.Delete, "휴지통으로 이동", { confirm = true }, enabled = canTrash && !submitting, modifier = Modifier.testTag("viewer-trash"))
+        else -> ToolIcon(Symbols.Delete, "휴지통으로 이동", trash, enabled = canTrash && !submitting, modifier = Modifier.testTag("viewer-trash"))
     }
-    if (confirm) AlertDialog(onDismissRequest = { if (!submitting) confirm = false }, title = { Text("휴지통으로 이동") },
-        text = { Text("‘${preview.entry.name}’을 휴지통으로 이동할까요? 휴지통에서 복원할 수 있습니다.") },
-        confirmButton = { TextButton(shapes = capsuleButtonShapes(), enabled = !submitting,
-            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error), onClick = {
-            submitting = true
-            model.enqueue("TRASH", listOf(preview.entry.location), destination = null,
-                onQueued = { confirm = false; model.closePreview() }, onFinished = { submitting = false }, preserveSelection = true)
-        }, modifier = Modifier.testTag("confirm-viewer-trash")) { Text("휴지통으로 이동") } },
-        dismissButton = { TextButton(shapes = capsuleButtonShapes(), enabled = !submitting, onClick = { confirm = false }) { Text("취소") } })
 }
 
 /**

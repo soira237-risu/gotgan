@@ -1,0 +1,25 @@
+<resources>
+    <color name="widget_surface">#FAF9F5</color>
+    <color name="widget_row">#F1E8E2</color>
+    <color name="widget_on_surface">#2B1F1A</color>
+    <color name="widget_accent">#93452E</color>
+    <color name="widget_track">#E6D7CF</color>
+
+    <string name="widget_description">즐겨찾기·최근 폴더와 남은 용량</string>
+
+    <style name="Widget.Gotgan.PlaceRow" parent="">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">48dp</item>
+        <item name="android:layout_marginTop">2dp</item>
+        <item name="android:background">@drawable/widget_row</item>
+        <item name="android:drawablePadding">12dp</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:paddingStart">14dp</item>
+        <item name="android:paddingEnd">14dp</item>
+        <item name="android:textColor">@color/widget_on_surface</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:visibility">gone</item>
+    </style>
+</resources>

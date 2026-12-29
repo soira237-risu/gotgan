@@ -178,9 +178,15 @@ private fun PlayerBody(player: PlaybackState, playback: PlaybackConnection, acti
     }
     Row(modifier.heightIn(min = 48.dp).clip(CircleShape).clickable(onClickLabel = if (player.video) "재생 화면 열기" else "빠른 재생 제어 열기", onClick = actions.player).testTag("mini-player-open"),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape), contentAlignment = Alignment.Center) {
-            if (artBitmap != null && !player.video) Image(artBitmap, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            else Icon(if (player.video) Symbols.Movie else Symbols.MusicNote, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        val video = LocalMiniVideo.current
+        if (player.video) Box(Modifier.size(width = 64.dp, height = 40.dp).clip(MaterialTheme.shapes.small)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
+            // The icon shows until the picture arrives, and stays when the film cannot be drawn here.
+            Icon(Symbols.Movie, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            video?.invoke(Modifier.matchParentSize())
+        } else Box(Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape), contentAlignment = Alignment.Center) {
+            if (artBitmap != null) Image(artBitmap, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            else Icon(Symbols.MusicNote, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Column(Modifier.weight(1f)) {
             Text(player.title, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)

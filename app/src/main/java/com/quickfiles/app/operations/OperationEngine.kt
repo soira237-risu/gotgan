@@ -132,6 +132,10 @@ class OperationEngine(
         }
     }
 
+    /** The trash records a finished TRASH task made and still holds, so the move can be undone. */
+    suspend fun trashedBy(task: String): List<String> = dao.items(task).filter { it.phase == "RESULT_DONE" }
+        .map { stableId(task, it.source) }.filter { dao.trash(it)?.state == "TRASHED" }
+
     private suspend fun execute(original: FileTask, onProgress: (FileTask) -> Unit) {
         // Paused or cancelled after it was picked but before it started: leave the user's choice in place.
         if (dao.task(original.id)?.state != "QUEUED") return

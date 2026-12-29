@@ -12,6 +12,7 @@
 # Try any of them with the workflow's manual run (tests=Name, report_only) before adding it here.
 
 ExplorerDeviceTest
+HomeWidgetDeviceTest
 ImageFormatsDeviceTest
 M2tsPlaybackDeviceTest
 OpenWithDeviceTest

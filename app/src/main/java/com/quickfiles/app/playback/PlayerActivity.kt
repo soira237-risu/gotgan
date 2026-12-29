@@ -58,13 +58,12 @@ class PlayerActivity : ComponentActivity() {
     private fun videoOutput(enabled: Boolean) {
         outputVisible = enabled
         if (enabled) outputOwner = java.lang.ref.WeakReference(this)
+        val mine = outputOwner?.get() === this
+        if (mine) VideoOutput.windowHolds.value = enabled
         fun videoTrack(visible: Boolean) {
-            if (!visible && outputOwner?.get() !== this) return
-            graph.playback.controller?.let { player ->
-                val disabled = player.trackSelectionParameters.disabledTrackTypes.contains(androidx.media3.common.C.TRACK_TYPE_VIDEO)
-                if (disabled == visible) player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, !visible).build()
-            }
+            // Once the mini player has borrowed the picture, a window that is going away must not switch it off.
+            if (!visible && (!mine || VideoOutput.borrowed)) return
+            graph.playback.controller?.let { VideoOutput.video(it, visible) }
         }
         // Hidden video does not need a decoder or an offscreen output queue. Keep the
         // audio renderer and session running, and restore video at the current position.

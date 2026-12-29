@@ -1,5 +1,10 @@
 package com.quickfiles.app.ui
 
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateDpAsState
 import com.quickfiles.app.ui.icons.Symbols
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.BackEventCompat
@@ -391,7 +396,11 @@ internal fun ViewControls(model: ExplorerViewModel, availableWidth: Float, state
     val glass = LocalGlass.current
     // In a folder (state given) the choice is remembered per folder; elsewhere it is the global default.
     val gridOn = state?.gridOverride ?: settings.grid
-    fun chooseGrid(grid: Boolean) { if (state != null) model.setGrid(grid) else model.updateSettings { it.copy(grid = grid) } }
+    val haptics = LocalHapticFeedback.current
+    fun chooseGrid(grid: Boolean) {
+        if (grid != gridOn) haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+        if (state != null) model.setGrid(grid) else model.updateSettings { it.copy(grid = grid) }
+    }
     @Composable fun capsule(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, icon: ImageVector? = null) {
         Row(modifier.heightIn(min = 48.dp).glass(glass).clickable(role = Role.Button, onClick = onClick).padding(start = if (icon != null) 10.dp else 14.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -651,6 +660,11 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
     val columns = gridColumns(width, LocalDensity.current.fontScale, settings.density)
     val grid = state.gridOverride ?: settings.grid
     val layout = if (grid) "grid:$columns:${settings.density}" else "list:${settings.listDensity}"
+    val previousLayout = remember { arrayOfNulls<String>(1) }
+    // Keyed on the layout so the first frame of a new one already starts faded; the first one shown is simply there.
+    val arrival = remember(layout) { Animatable(if (previousLayout[0] == null) 1f else 0f).also { previousLayout[0] = layout } }
+    LaunchedEffect(arrival) { arrival.animateTo(1f, MaterialMotion.screenEnter(300)) }
+    Box(Modifier.graphicsLayer { alpha = arrival.value; scaleX = .94f + .06f * arrival.value; scaleY = scaleX }) {
     // Recreate only the layout state, keeping the provider's entry list and selection untouched.
     key(state.location?.key, state.viewportEpoch, layout, state.query, state.kind, state.date, state.size, state.searchResults != null) {
         val anchor = remember { model.currentViewportAnchor() }
@@ -658,9 +672,12 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
         val currentEntries by rememberUpdatedState(entries)
         val currentBottomInset by rememberUpdatedState(bottomInset)
         DisposableEffect(model) { onDispose { model.flushViewport() } }
-        val click: (FileEntry) -> Unit = { if (model.state.value.selected.isNotEmpty()) model.select(it) else model.open(it) }
+        val haptics = LocalHapticFeedback.current
+        val click: (FileEntry) -> Unit = {
+            if (model.state.value.selected.isNotEmpty()) { model.select(it); haptics.performHapticFeedback(HapticFeedbackType.SegmentTick) }
+            else model.open(it)
+        }
         // A long press that starts selecting answers at once with the system's long-press tick.
-        val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
         val selectionStarted: () -> Unit = { haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress) }
         val selectionPainted: () -> Unit = { haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove) }
         val configuration = androidx.compose.ui.platform.LocalConfiguration.current
@@ -749,12 +766,17 @@ private fun EntryCollection(entries: List<FileEntry>, state: ExplorerState, mode
             }
         }
     }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewModel, grid: Boolean, relativeRoot: String?, listDensity: ListDensity = ListDensity.COMPACT, selecting: Boolean = false, square: Boolean = true, kept: Boolean = false, open: () -> Unit) {
-    val shape = MaterialTheme.shapes.small
+    // A selected file's picture takes another shape: rounder and set in a little on the grid, a circle in the list.
+    val corner by animateDpAsState(if (!selected) 12.dp else if (grid) 28.dp else listDensity.thumbnailSize.dp / 2,
+        MaterialMotion.spatialFast(), label = "file-selection-corner")
+    val inset = key(Unit) { animateFloatAsState(if (selected && grid) .92f else 1f, MaterialMotion.spatialFast(), label = "file-selection-inset") }
+    val shape = RoundedCornerShape(corner.coerceAtLeast(0.dp))
     val cardShape = MaterialTheme.shapes.medium
     val background = key(MaterialTheme.colorScheme) {
         animateColorAsState(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
@@ -783,6 +805,7 @@ private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewMod
     val icon = when { entry.isDirectory -> Symbols.FolderFilled; entry.isImage -> Symbols.Image; entry.isVideo -> Symbols.Movie; entry.isAudio -> Symbols.MusicNote; entry.isPdf -> Symbols.PictureAsPdf; entry.isArchive -> Symbols.FolderZip; else -> Symbols.Draft }
     @Composable fun thumbnail(size: Modifier) {
         Box(size.then(if (entry.isImage) Modifier.onPlaced { tile.coordinates = it }.graphicsLayer { alpha = if (model.flightEntryId == entry.id) 0f else 1f } else Modifier)
+            .graphicsLayer { scaleX = inset.value; scaleY = inset.value }
             .clip(shape).background(if (entry.isDirectory) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow), contentAlignment = Alignment.Center) {
             Icon(icon, null, Modifier.size(if (grid) 44.dp else 28.dp),
                 tint = if (entry.isDirectory) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
