@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "곳간"
 include(":app")
+include(":baselineprofile")
