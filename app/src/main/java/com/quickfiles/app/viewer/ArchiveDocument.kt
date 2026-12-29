@@ -9,7 +9,9 @@ import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.archivers.zip.UnicodePathExtraField
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
+import org.apache.commons.compress.archivers.zip.ZipEncodingHelper
 import org.apache.commons.compress.archivers.zip.ZipFile
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
@@ -23,6 +25,7 @@ import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 import java.util.Locale
+import java.util.zip.CRC32
 
 /** One member of any supported archive. [size] and [crc] are -1 when the format does not record them. */
 data class ArchiveItem(val name: String, val isDirectory: Boolean, val size: Long = -1, val crc: Long = -1,
@@ -156,7 +159,18 @@ object ArchiveSafety {
             }
         }
     }
-    internal fun item(entry: ZipArchiveEntry) = ArchiveItem(entry.name, entry.isDirectory, entry.size, entry.crc, entry.isUnixSymlink, entry.generalPurposeBit.usesEncryption())
+    internal fun item(entry: ZipArchiveEntry) = ArchiveItem(zipName(entry), entry.isDirectory, entry.size, entry.crc, entry.isUnixSymlink, entry.generalPurposeBit.usesEncryption())
+    /**
+     * ZipFile applies the InfoZIP Unicode Path field (0x7075) only while reading local headers, which [ArchiveDocument] skips,
+     * so the central directory's copy is applied here the same way: only without the UTF-8 flag and only if it was written for these name bytes.
+     */
+    private fun zipName(entry: ZipArchiveEntry): String {
+        if (entry.generalPurposeBit.usesUTF8ForNames()) return entry.name
+        val field = entry.getExtraField(UnicodePathExtraField.UPATH_ID) as? UnicodePathExtraField ?: return entry.name
+        val raw = entry.rawName ?: return entry.name
+        if (CRC32().apply { update(raw) }.value != field.nameCRC32) return entry.name
+        return try { ZipEncodingHelper.getZipEncoding(Charsets.UTF_8).decode(field.unicodeName) } catch (e: IOException) { entry.name }
+    }
 }
 
 /**
@@ -188,7 +202,7 @@ class ArchiveDocument private constructor(private val backend: Backend, val entr
 
     /**
      * Previews run one at a time. Paging quickly cancels a preview while its blocking read is still running;
-     * tar shares one cursor and 7z is not thread-safe, so the next preview waits for that read to stop.
+     * tar shares one cursor, 7z is not thread-safe and a zip member's first open seeks the shared channel, so the next preview waits for that read to stop.
      */
     private val reading = Mutex()
     suspend fun preview(entry: ArchiveItem, maximum: Int): ByteArray = reading.withLock {
@@ -236,11 +250,18 @@ class ArchiveDocument private constructor(private val backend: Backend, val entr
 
     private interface Backend : Closeable { fun open(index: Int): InputStream }
 
+    /**
+     * The first open of a member reads its local header to find where its data starts (and checks it ends before the central directory).
+     * That seeks the shared channel without the lock member streams read under, so a member must not be opened while another is read
+     * on a different thread: [preview] holds [reading] around open and read, and extraction opens and reads members one after another.
+     */
     private class ZipBackend(private val zip: ZipFile, private val members: List<ZipArchiveEntry>) : Backend {
         override fun open(index: Int): InputStream {
             val entry = members[index]
             if (!zip.canReadEntryData(entry)) throw StorageException(StorageError.UNSUPPORTED, "이 압축 방식을 지원하지 않습니다.")
-            return zip.getInputStream(entry)
+            // A damaged local header used to fail when the archive opened; it now fails here, with the same message.
+            return try { zip.getInputStream(entry) } catch (e: StorageException) { throw e }
+                catch (e: IOException) { throw StorageException(StorageError.READ, "압축파일을 읽을 수 없습니다. 손상되었거나 지원하지 않는 형식입니다.", e) }
         }
         override fun close() = zip.close()
     }
@@ -335,7 +356,9 @@ class ArchiveDocument private constructor(private val backend: Backend, val entr
             try {
                 when (format) {
                     ArchiveFormat.Zip -> {
-                        val zip = ZipFile.builder().setSeekableByteChannel(channel).get()
+                        // Everything listed and checked (name, sizes, CRC, encryption, links) is in the central directory, so local headers are
+                        // left until a member opens: over a remote file the list then costs the archive's tail instead of a read near every member.
+                        val zip = ZipFile.builder().setSeekableByteChannel(channel).setIgnoreLocalFileHeader(true).get()
                         try {
                             val members = mutableListOf<ZipArchiveEntry>()
                             val enumeration = zip.entries
