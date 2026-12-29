@@ -1,7 +1,9 @@
 package com.quickfiles.app.storage
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,8 +15,13 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
+import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import java.util.UUID
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -33,6 +40,10 @@ object VaultCipher {
     private const val MAGIC = 0x47564C31 // "GVL1"
     const val CHUNK = 64 * 1024
     private const val TAG_BITS = 128
+    private const val TAG_BYTES = 16
+    private const val HEADER_BYTES = 16
+    private const val LENGTH_BYTES = 4
+    private const val RECORD_OVERHEAD = LENGTH_BYTES + TAG_BYTES
     private val random = SecureRandom()
 
     fun newKey(): SecretKey = SecretKeySpec(ByteArray(32).also(random::nextBytes), "AES")
@@ -82,6 +93,172 @@ object VaultCipher {
         }
     }
 
+    /**
+     * Opens a streaming random-access reader over a vault file without decrypting the whole file to disk.
+     * Each 64 KiB chunk is authenticated as it is read; the header, layout and (when known) expected plaintext
+     * size are validated up front. Any damage, truncation, trailing data or wrong key raises
+     * [StorageError.INVALID_RESPONSE].
+     */
+    fun openDecryptStream(file: File, key: SecretKey, offset: Long, expectedPlainSize: Long? = null): InputStream {
+        require(offset >= 0) { "offset must not be negative" }
+        val channel = FileChannel.open(file.toPath(), StandardOpenOption.READ)
+        try {
+            val fileLength = channel.size()
+            val header = ByteArray(HEADER_BYTES)
+            if (!readFully(channel, 0L, header, 0, HEADER_BYTES) || readInt(header, 0) != MAGIC) throw corruptFormat()
+            val prefix = header.copyOfRange(4, 12)
+            if (readInt(header, 12) != CHUNK) throw corruptFormat()
+            if (expectedPlainSize != null) {
+                if (expectedPlainSize < 0 || encryptedSize(expectedPlainSize) != fileLength) {
+                    throw StorageException(StorageError.INVALID_RESPONSE, "보관함 파일이 손상되었습니다.")
+                }
+                if (offset > expectedPlainSize || (offset == expectedPlainSize && expectedPlainSize > 0)) {
+                    return ChunkInputStream(channel, fileLength, key, prefix, 0L, 0L, expectedPlainSize, 0, true)
+                }
+            }
+            val chunkIndex = offset / CHUNK
+            val skip = (offset % CHUNK).toInt()
+            val recordPos = try {
+                Math.addExact(HEADER_BYTES.toLong(), Math.multiplyExact(chunkIndex, (RECORD_OVERHEAD + CHUNK).toLong()))
+            } catch (_: ArithmeticException) {
+                if (expectedPlainSize == null) {
+                    return ChunkInputStream(channel, fileLength, key, prefix, 0L, 0L, null, 0, true)
+                }
+                throw StorageException(StorageError.INVALID_RESPONSE, "보관함 파일이 손상되었습니다.")
+            }
+            if (expectedPlainSize == null && recordPos >= fileLength) {
+                return ChunkInputStream(channel, fileLength, key, prefix, recordPos, chunkIndex, null, 0, true)
+            }
+            if (recordPos >= fileLength) throw StorageException(StorageError.INVALID_RESPONSE, "보관함 파일이 손상되었습니다.")
+            return ChunkInputStream(channel, fileLength, key, prefix, recordPos, chunkIndex, expectedPlainSize, skip, false)
+        } catch (t: Throwable) {
+            try { channel.close() } catch (_: Throwable) {}
+            throw t
+        }
+    }
+
+    private fun encryptedSize(plainSize: Long): Long = try {
+        val chunks = if (plainSize == 0L) 1L else Math.addExact(plainSize, CHUNK - 1L) / CHUNK
+        Math.addExact(Math.addExact(HEADER_BYTES.toLong(), Math.multiplyExact(chunks, RECORD_OVERHEAD.toLong())), plainSize)
+    } catch (_: ArithmeticException) {
+        throw StorageException(StorageError.INVALID_RESPONSE, "보관함 파일 크기가 올바르지 않습니다.")
+    }
+
+    private fun corruptFormat() = StorageException(StorageError.INVALID_RESPONSE, "보관함 파일 형식이 올바르지 않습니다.")
+
+    private fun readInt(buffer: ByteArray, offset: Int): Int =
+        ((buffer[offset].toInt() and 0xFF) shl 24) or ((buffer[offset + 1].toInt() and 0xFF) shl 16) or
+            ((buffer[offset + 2].toInt() and 0xFF) shl 8) or (buffer[offset + 3].toInt() and 0xFF)
+
+    private fun readFully(channel: FileChannel, position: Long, buffer: ByteArray, offset: Int, length: Int): Boolean {
+        val target = ByteBuffer.wrap(buffer, offset, length)
+        var pos = position
+        while (target.hasRemaining()) {
+            val read = channel.read(target, pos)
+            if (read <= 0) return false
+            pos += read
+        }
+        return true
+    }
+
+    /** Decrypts only the chunks the caller reads, seeking straight to the chunk containing [offset]. */
+    private class ChunkInputStream(
+        private val channel: FileChannel,
+        private val fileLength: Long,
+        private val key: SecretKey,
+        private val prefix: ByteArray,
+        private var recordPos: Long,
+        private var chunkIndex: Long,
+        private val expectedPlainSize: Long?,
+        private var pendingSkip: Int,
+        private var endOfFile: Boolean,
+    ) : InputStream() {
+        private var plain: ByteArray? = null
+        private var plainPos = 0
+        private var plainLen = 0
+        private val lengthBytes = ByteArray(LENGTH_BYTES)
+        private var closed = false
+
+        private fun corrupt() = StorageException(StorageError.INVALID_RESPONSE, "보관함 파일이 손상되었습니다.")
+
+        private fun loadNext(): Boolean {
+            if (endOfFile) return false
+            if (recordPos < HEADER_BYTES.toLong() || recordPos >= fileLength) throw corrupt()
+            if (!readFully(channel, recordPos, lengthBytes, 0, LENGTH_BYTES)) throw corrupt()
+            val sealedLen = readInt(lengthBytes, 0)
+            if (sealedLen < TAG_BYTES || sealedLen > CHUNK + TAG_BYTES) throw corrupt()
+            val recordEnd = try {
+                Math.addExact(recordPos, Math.addExact(LENGTH_BYTES.toLong(), sealedLen.toLong()))
+            } catch (_: ArithmeticException) { throw corrupt() }
+            if (recordEnd > fileLength) throw corrupt()
+            val last = recordEnd == fileLength
+            if (!last && sealedLen != CHUNK + TAG_BYTES) throw corrupt()
+            val plainLenExpected = sealedLen - TAG_BYTES
+            val expected = expectedPlainSize
+            if (expected != null) {
+                val chunkStart = try { Math.multiplyExact(chunkIndex, CHUNK.toLong()) } catch (_: ArithmeticException) { throw corrupt() }
+                if (last) {
+                    if (expected - chunkStart != plainLenExpected.toLong()) throw corrupt()
+                } else {
+                    val chunkEnd = try { Math.addExact(chunkStart, CHUNK.toLong()) } catch (_: ArithmeticException) { throw corrupt() }
+                    if (expected <= chunkEnd) throw corrupt()
+                }
+            }
+            val sealed = ByteArray(sealedLen)
+            if (!readFully(channel, recordPos + LENGTH_BYTES, sealed, 0, sealedLen)) throw corrupt()
+            val opened = try {
+                cipher(Cipher.DECRYPT_MODE, key, prefix, chunkIndex, last).doFinal(sealed)
+            } catch (e: AEADBadTagException) {
+                throw StorageException(StorageError.INVALID_RESPONSE, "보관함 파일이 손상되었거나 다른 키로 잠겨 있습니다.", e)
+            } catch (e: GeneralSecurityException) {
+                throw StorageException(StorageError.INVALID_RESPONSE, "보관함 파일이 손상되었거나 다른 키로 잠겨 있습니다.", e)
+            }
+            if (opened.size != plainLenExpected) throw corrupt()
+            recordPos = recordEnd
+            chunkIndex++
+            endOfFile = last
+            plain = opened
+            plainLen = opened.size
+            plainPos = if (pendingSkip > 0) {
+                val skip = minOf(pendingSkip, opened.size)
+                pendingSkip = 0
+                skip
+            } else 0
+            return true
+        }
+
+        override fun read(): Int {
+            while (plainPos >= plainLen) {
+                if (!loadNext()) return -1
+            }
+            return plain!![plainPos++].toInt() and 0xFF
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            if (off < 0 || len < 0 || off > b.size - len) throw IndexOutOfBoundsException()
+            var total = 0
+            while (total < len) {
+                if (plainPos >= plainLen) {
+                    if (!loadNext()) break
+                    continue
+                }
+                val count = minOf(len - total, plainLen - plainPos)
+                System.arraycopy(plain!!, plainPos, b, off + total, count)
+                plainPos += count
+                total += count
+            }
+            return if (total == 0) -1 else total
+        }
+
+        override fun close() {
+            if (!closed) {
+                closed = true
+                channel.close()
+            }
+        }
+    }
+
     fun seal(key: SecretKey, plain: ByteArray): ByteArray = java.io.ByteArrayOutputStream().also { encrypt(key, plain.inputStream(), it) }.toByteArray()
     fun open(key: SecretKey, sealed: ByteArray): ByteArray = java.io.ByteArrayOutputStream().also { decrypt(key, sealed.inputStream(), it) }.toByteArray()
 
@@ -111,7 +288,7 @@ data class VaultItem(val id: String, val name: String, val size: Long, val modif
  * data key. The data key exists in memory only while unlocked; [KeyGuard] wraps it at rest (Android Keystore in the app).
  * Opened files are decrypted into [openRoot], which is wiped whenever the vault locks.
  */
-class Vault(root: File, openRoot: File, private val guard: KeyGuard) {
+class Vault(root: File, openRoot: File, private val guard: KeyGuard, private val wipeScope: CoroutineScope? = null) {
     /** Wraps and unwraps the data key; the app's implementation requires the user's fingerprint or screen lock. */
     interface KeyGuard {
         fun wrap(key: ByteArray): ByteArray
@@ -130,7 +307,28 @@ class Vault(root: File, openRoot: File, private val guard: KeyGuard) {
     val isSetUp: Boolean get() = keyFile.isFile
     val isUnlocked: Boolean get() = key != null
 
-    init { openRoot.deleteRecursively() }
+    init {
+        val orphans = if (wipeScope != null) {
+            openRoot.parentFile?.listFiles().orEmpty().filter { it.isDirectory && it.name.startsWith("${openRoot.name}-wipe-") }
+        } else emptyList()
+        wipeOpenRoot()
+        if (wipeScope != null && orphans.isNotEmpty()) {
+            wipeScope.launch(Dispatchers.IO) { orphans.forEach { it.deleteRecursively() } }
+        }
+    }
+
+    /** Moves decrypted copies out of the way atomically and deletes them off the caller thread when [wipeScope] is set. */
+    private fun wipeOpenRoot() {
+        val scope = wipeScope
+        if (scope == null) { openRoot.deleteRecursively(); return }
+        if (!openRoot.exists()) return
+        val tombstone = File(openRoot.parentFile, "${openRoot.name}-wipe-${UUID.randomUUID()}")
+        if (openRoot.renameTo(tombstone)) {
+            scope.launch(Dispatchers.IO) { tombstone.deleteRecursively() }
+        } else {
+            openRoot.deleteRecursively()
+        }
+    }
 
     /** Creates the data key on first use, or unwraps the existing one; [guard] decides whether the user may. */
     suspend fun unlock() = withContext(Dispatchers.IO) {
@@ -147,7 +345,7 @@ class Vault(root: File, openRoot: File, private val guard: KeyGuard) {
     fun lock() {
         key = null
         state.value = null
-        openRoot.deleteRecursively()
+        wipeOpenRoot()
     }
 
     private fun requireKey(): SecretKey = key ?: throw StorageException(StorageError.ACCESS, "보관함이 잠겨 있습니다. 다시 열어 주세요.")
@@ -183,6 +381,12 @@ class Vault(root: File, openRoot: File, private val guard: KeyGuard) {
         FileInputStream(File(root, "${item.id}.bin")).buffered().use { input -> part.outputStream().buffered().use { VaultCipher.decrypt(key, input, it) } }
         check(part.renameTo(target)) { "보관함 파일을 열지 못했습니다." }
         target
+    }
+
+    /** Opens a streaming reader for [item] at [offset] without writing a decrypted copy into [openRoot]. */
+    internal fun openStream(item: VaultItem, offset: Long): InputStream {
+        val key = requireKey()
+        return VaultCipher.openDecryptStream(File(root, "${item.id}.bin"), key, offset, item.size)
     }
 
     /** Deletes items for good: the encrypted file, its record, and any decrypted copy. */
@@ -236,8 +440,10 @@ class VaultProvider(private val vault: Vault) : FileBackedProvider {
     override suspend fun openRead(location: StorageLocation): ReadHandle = openRead(location, 0, null)
     override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle = withContext(Dispatchers.IO) {
         require(offset >= 0)
-        val file = fileForRead(location)
-        val stream: InputStream = FileInputStream(file).also { it.channel.position(offset) }
-        ReadHandle(stream, (file.length() - offset).coerceAtLeast(0))
+        val resolved = item(location)
+        if (expected != null && !expected.matches(entry(resolved).revision)) {
+            throw StorageException(StorageError.CONFLICT, "원본 파일이 변경되어 작업을 중단했습니다.")
+        }
+        ReadHandle(vault.openStream(resolved, offset), (resolved.size - offset).coerceAtLeast(0))
     }
 }

@@ -71,17 +71,17 @@ class StorageAnalyzerTest {
         var read = 0L
         val local = LocalStorageProvider(root) { true }
         val counting = object : StorageProvider by local {
-            override suspend fun openRead(location: StorageLocation): ReadHandle {
-                val handle = local.openRead(location)
-                return ReadHandle(object : java.io.FilterInputStream(handle.stream) {
-                    override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, len).also { if (it > 0) read += it }
-                }, handle.length) { handle.close() }
-            }
+            private fun count(handle: ReadHandle) = ReadHandle(object : java.io.FilterInputStream(handle.stream) {
+                override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, len).also { if (it > 0) read += it }
+            }, handle.length) { handle.close() }
+            override suspend fun openRead(location: StorageLocation): ReadHandle = count(local.openRead(location))
+            override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle =
+                count(local.openRead(location, offset, expected))
         }
         val report = StorageAnalyzer().analyze(counting, StorageLocation(LOCAL_SOURCE), includeHidden = false, findDuplicates = true)
         assertEquals(listOf("a copy.mp4", "a.mp4"), report.duplicates.single().files.map { it.name })
-        // Four heads, then only the three files sharing a start are read in full; "other.mp4" never is.
-        assertEquals(4 * 64 * 1024L + 3L * size, read)
+        // Four heads, three tails, then only the two files matching head AND tail are read in full; "other.mp4" never is.
+        assertEquals(4 * 64 * 1024L + 3 * 64 * 1024L + 2L * size, read)
     }
 
     @Test fun unreadableSubfoldersAreCountedNotFatal() = runBlocking {

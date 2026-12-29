@@ -7,13 +7,16 @@ import com.quickfiles.app.AppGraph
 import com.quickfiles.app.data.*
 import com.quickfiles.app.storage.*
 import kotlinx.coroutines.*
+import java.io.BufferedInputStream
+import java.io.Closeable
 import java.io.IOException
+import java.io.InputStream
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class StorageDataSource(private val graph: AppGraph) : BaseDataSource(true) {
     private val retryBudget = ReadRetryBudget()
     private val opener = RemoteOpener()
-    private var handle: ReadHandle? = null
+    private var handle: BufferedReadHandle? = null
     private var reader: Job? = null
     private var uri: Uri? = null
     private var remaining = C.LENGTH_UNSET.toLong()
@@ -26,9 +29,10 @@ class StorageDataSource(private val graph: AppGraph) : BaseDataSource(true) {
             val stream = java.io.FileInputStream(file)
             try {
                 stream.channel.position(dataSpec.position)
-                handle = ReadHandle(stream, (file.length() - dataSpec.position).coerceAtLeast(0))
+                val length = (file.length() - dataSpec.position).coerceAtLeast(0)
                 uri = dataSpec.uri
-                remaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) minOf(dataSpec.length, handle!!.length!!) else handle!!.length!!
+                remaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) minOf(dataSpec.length, length) else length
+                handle = BufferedReadHandle(ReadHandle(stream, length), remaining)
                 opened = true; transferStarted(dataSpec); return remaining
             } catch (e: Exception) { stream.close(); throw e }
         }
@@ -44,9 +48,11 @@ class StorageDataSource(private val graph: AppGraph) : BaseDataSource(true) {
             finally { stream?.close() }
         }
         try {
-            handle = runBlocking { ready.await() }
+            val raw = runBlocking { ready.await() }
             uri = dataSpec.uri
-            remaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else handle!!.length ?: C.LENGTH_UNSET.toLong()
+            remaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else raw.length ?: C.LENGTH_UNSET.toLong()
+            try { handle = BufferedReadHandle(raw, remaining) }
+            catch (e: Exception) { runCatching { raw.close() }; throw e }
             opened = true; transferStarted(dataSpec); return remaining
         } catch (e: Exception) { close(); throw MediaReadError(e, retryBudget) }
     }
@@ -76,3 +82,28 @@ class StorageDataSource(private val graph: AppGraph) : BaseDataSource(true) {
 }
 
 internal class MediaReadError(cause: Throwable, val budget: ReadRetryBudget) : IOException("Media read failed", cause)
+
+/**
+ * Buffers a provider stream for playback. Codecs issue many tiny reads and [M2tsReader] reads a 4-byte header
+ * and a 188-byte packet for every M2TS packet; one buffered stream keeps those off the provider and its network.
+ * Unknown-length opens get 256 KiB; a bounded open (a probe or a seek range) is capped to its length so tiny
+ * ranges never allocate or read past what was asked.
+ */
+internal class BufferedReadHandle(private val raw: ReadHandle, maxBytes: Long) : Closeable {
+    val stream: InputStream = BufferedInputStream(raw.stream, bufferSize(maxBytes))
+    val length: Long? get() = raw.length
+
+    override fun close() {
+        try { stream.close() } finally { raw.close() }
+    }
+
+    companion object {
+        const val DEFAULT_BUFFER_BYTES = 256 * 1024
+
+        fun bufferSize(maxBytes: Long): Int = when {
+            maxBytes < 0 -> DEFAULT_BUFFER_BYTES
+            maxBytes == 0L -> 1
+            else -> maxBytes.coerceAtMost(DEFAULT_BUFFER_BYTES.toLong()).toInt()
+        }
+    }
+}

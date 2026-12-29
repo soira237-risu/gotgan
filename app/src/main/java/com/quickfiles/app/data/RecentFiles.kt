@@ -23,7 +23,7 @@ object RecentFiles {
     suspend fun record(dao: ExplorerDao, entry: FileEntry, now: Long = System.currentTimeMillis()) {
         if (entry.isDirectory || entry.location.sourceId == INBOX_SOURCE || entry.location.sourceId == VAULT_SOURCE) return
         dao.save(SavedValue(PREFIX + entry.id, encode(entry), now))
-        dao.savedValues("$PREFIX%", KEEP + 50).drop(KEEP).forEach { dao.removeSaved(it.key) }
+        dao.pruneSavedPrefix("$PREFIX%", KEEP)
     }
 
     suspend fun list(dao: ExplorerDao, limit: Int = 100): List<FileEntry> = dao.savedValues("$PREFIX%", limit).mapNotNull { decode(it.value) }

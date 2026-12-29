@@ -120,10 +120,10 @@ class ContentCacheTest {
             while (true) { buffer.clear(); val n = channel.read(buffer); if (n < 0) break; out.write(buffer.array(), 0, n) }
         }
         assertArrayEquals(data, out.toByteArray())
-        assertEquals(listOf(0L, 1024 * 1024L, 2 * 1024 * 1024L), provider.offsets)
+        assertEquals("Sequential blocks reuse one ranged stream", listOf(0L), provider.offsets)
         // A second channel finds the blocks on disk and fetches nothing.
         cache.channel(provider, provider.stat(StorageLocation("nas", "big.zip"))).use { it.position(1024 * 1024L + 10); assertEquals(4, it.read(ByteBuffer.allocate(4))) }
-        assertEquals(3, provider.offsets.size)
+        assertEquals(1, provider.offsets.size)
     }
     @Test fun runningTotalKeepsTheCacheUnderItsLimitAndRecoversFromOutsideDeletes() = runBlocking {
         val folder = temp.newFolder(); val limit = 1024 * 1024L

@@ -33,9 +33,9 @@ android {
         applicationId = "com.quickfiles.app"
         minSdk = 30
         targetSdk = 36
-        // The release workflow derives both from the vX.Y.Z tag; local builds keep the defaults.
-        versionCode = providers.gradleProperty("gotgan.versionCode").map(String::toInt).getOrElse(100)
-        versionName = providers.gradleProperty("gotgan.versionName").getOrElse("1.0.0")
+        // The release workflow derives both from the vX.Y.Z tag; local builds use the defaults, raised with each release.
+        versionCode = providers.gradleProperty("gotgan.versionCode").map(String::toInt).getOrElse(10100)
+        versionName = providers.gradleProperty("gotgan.versionName").getOrElse("1.1.0")
         testInstrumentationRunner = "com.quickfiles.app.GotganTestRunner"
     }
 

@@ -9,6 +9,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
 
@@ -47,6 +48,10 @@ class Inbox(
             val total = described.map { it.second.second }.takeIf { sizes -> sizes.all { it != null } }?.sumOf { it!! }
             var copied = 0L
             val taken = mutableSetOf<String>()
+            val context = coroutineContext
+            // Shared by every file in the batch; allocated only when a content stream is actually copied.
+            var sharedBuffer: ByteArray? = null
+            val space = InboxSpaceGuard(usableSpace = { folder.usableSpace })
             described.map { (item, info) ->
                 val name = uniqueName(info.first, taken)
                 val target = File(folder, name)
@@ -56,13 +61,9 @@ class Inbox(
                         val input = resolver.openInputStream(item.uri) ?: throw StorageException(StorageError.READ, "보낸 앱에서 파일을 읽을 수 없습니다.")
                         input.use { source ->
                             target.outputStream().use { output ->
-                                val buffer = ByteArray(128 * 1024)
-                                while (true) {
-                                    coroutineContext.ensureActive()
-                                    val n = source.read(buffer)
-                                    if (n < 0) break
-                                    if (folder.usableSpace < n) throw StorageException(StorageError.NO_SPACE, "받은 파일을 보관할 저장 공간이 부족합니다.")
-                                    output.write(buffer, 0, n); copied += n; progress(copied, total)
+                                val buffer = sharedBuffer ?: ByteArray(128 * 1024).also { sharedBuffer = it }
+                                copyIncomingStream(source, output, buffer, space, { context.ensureActive() }) { n ->
+                                    copied += n; progress(copied, total)
                                 }
                             }
                         }
@@ -163,6 +164,62 @@ class Inbox(
             return candidate
         }
     }
+}
+
+internal const val INBOX_NO_SPACE = "받은 파일을 보관할 저장 공간이 부족합니다."
+
+/**
+ * Free-space check for [Inbox.receive]. Asking statfs (`File.usableSpace`) for every 8–128 KiB read block was a
+ * system call per block; while space is ample this keeps a running estimate and rechecks every [RECHECK] bytes.
+ * Near the limit (below [LOW] bytes free) it checks on every block with the exact `usableSpace < n` rule, so a
+ * device with only a few MiB free keeps the same accept/reject behaviour.
+ */
+internal class InboxSpaceGuard(
+    private val usableSpace: () -> Long,
+    private val recheckBytes: Long = RECHECK,
+    private val low: Long = LOW,
+) {
+    private var free = 0L
+    private var sinceCheck = 0L
+    private var initialized = false
+
+    fun take(bytes: Int) {
+        if (!initialized || sinceCheck >= recheckBytes || free < bytes + low) {
+            free = usableSpace()
+            sinceCheck = 0
+            initialized = true
+        }
+        if (free < bytes) throw StorageException(StorageError.NO_SPACE, INBOX_NO_SPACE)
+        free -= bytes
+        sinceCheck += bytes
+    }
+
+    companion object {
+        const val RECHECK = 8L * 1024 * 1024
+        const val LOW = 8L * 1024 * 1024
+    }
+}
+
+/** Copies one incoming stream into [output], checking cancellation before each read and free space before each write. */
+internal fun copyIncomingStream(
+    source: InputStream,
+    output: OutputStream,
+    buffer: ByteArray,
+    space: InboxSpaceGuard,
+    checkCancel: () -> Unit,
+    onChunk: (Int) -> Unit,
+): Long {
+    var copied = 0L
+    while (true) {
+        checkCancel()
+        val n = source.read(buffer)
+        if (n < 0) break
+        space.take(n)
+        output.write(buffer, 0, n)
+        copied += n
+        onChunk(n)
+    }
+    return copied
 }
 
 /** Read-only view of received files, so the transfer engine and viewers treat them like any other source. */
