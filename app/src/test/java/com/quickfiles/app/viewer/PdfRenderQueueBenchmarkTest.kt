@@ -5,6 +5,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -16,12 +18,14 @@ import java.util.concurrent.atomic.AtomicInteger
  * remote lock. The client-side queue must keep cancelled requests out of Binder entirely.
  */
 class PdfRenderQueueBenchmarkTest {
-    private class FakePdfService(private val renderMillis: Long = 20) {
+    /** With a [gate], a render stays in flight until it opens, so a storm's length does not depend on the host's speed. */
+    private class FakePdfService(private val renderMillis: Long = 20, private val gate: CountDownLatch? = null) {
         val renders = AtomicInteger(0)
 
         @Synchronized
         fun render(page: Int, width: Int): Int {
             renders.incrementAndGet()
+            gate?.let { check(it.await(30, TimeUnit.SECONDS)) { "the storm never finished" } }
             val deadline = System.nanoTime() + renderMillis * 1_000_000
             while (System.nanoTime() < deadline) Thread.onSpinWait()
             return page
@@ -48,7 +52,8 @@ class PdfRenderQueueBenchmarkTest {
 
     @Test
     fun flingOrJumpStormCoalescesToInFlightAndTarget() = runBlocking {
-        val service = FakePdfService()
+        val storm = CountDownLatch(1)
+        val service = FakePdfService(gate = storm)
         val queue = PdfRenderQueue()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val start = System.nanoTime()
@@ -60,6 +65,7 @@ class PdfRenderQueueBenchmarkTest {
             if (page == 499) target = active
         }
         val cancelAt = System.nanoTime()
+        storm.countDown()
         target!!.join()
         val targetMs = (System.nanoTime() - cancelAt) / 1_000_000
         val totalMs = (System.nanoTime() - start) / 1_000_000
@@ -73,7 +79,8 @@ class PdfRenderQueueBenchmarkTest {
 
     @Test
     fun pinchZoomStormCoalescesToFinalWidth() = runBlocking {
-        val service = FakePdfService()
+        val storm = CountDownLatch(1)
+        val service = FakePdfService(gate = storm)
         val queue = PdfRenderQueue()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val start = System.nanoTime()
@@ -88,6 +95,7 @@ class PdfRenderQueueBenchmarkTest {
             if (width == finalWidth) finalJobs = jobs
         }
         val cancelAt = System.nanoTime()
+        storm.countDown()
         finalJobs.forEach { it.join() }
         val targetMs = (System.nanoTime() - cancelAt) / 1_000_000
         val totalMs = (System.nanoTime() - start) / 1_000_000
