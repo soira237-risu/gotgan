@@ -238,7 +238,9 @@ internal fun SettingsPanel(model: ExplorerViewModel) {
                 modifier = Modifier.semantics { contentDescription = "텍스트 글자 크기"; stateDescription = "${settings.textSize}sp" })
         }
         CrashReportsSection(model.graph.crashLog)
-        Text("곳간 1.0.0 · 개인 설치용\n휴지통은 자동으로 비우지 않습니다.", Modifier.padding(start = 4.dp, top = 24.dp),
+        val context = LocalContext.current
+        val version = remember { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty() }
+        Text("곳간 $version · 개인 설치용\n휴지통은 자동으로 비우지 않습니다.", Modifier.padding(start = 4.dp, top = 24.dp),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
