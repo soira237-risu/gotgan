@@ -13,6 +13,11 @@ open class FakeJournal : ExplorerDao {
     private val trashFlow = MutableStateFlow<List<TrashItem>>(emptyList())
     override suspend fun task(task: FileTask) { taskRows[task.id] = task; taskFlow.value = taskRows.values.toList() }
     override suspend fun task(id: String) = taskRows[id]
+    override suspend fun progress(id: String, bytes: Long, totalBytes: Long, speed: Long, message: String, updated: Long) =
+        running(id) { it.copy(bytes = bytes, totalBytes = totalBytes, speed = speed, message = message, updated = updated) }
+    override suspend fun progressMessage(id: String, message: String) = running(id) { it.copy(message = message, speed = 0) }
+    /** Like the UPDATE ... WHERE state = 'RUNNING' queries: a task in any other state is left alone. */
+    private suspend fun running(id: String, change: (FileTask) -> FileTask) = taskRows[id]?.takeIf { it.state == "RUNNING" }?.let { task(change(it)); 1 } ?: 0
     override fun tasks() = taskFlow
     override fun activeProgress() = taskFlow.map { tasks -> tasks.filter { it.state in setOf("RUNNING", "QUEUED", "PREPARING", "PAUSING", "CANCELLING") }.map { TaskProgress(it.state, it.bytes, it.totalBytes) } }
     override fun finishedTaskIds() = taskFlow.map { tasks -> tasks.filter { it.state == "COMPLETE" || it.state == "CANCELLED" }.map { it.id } }

@@ -380,7 +380,7 @@ class OperationEngine(
                                     val checkpointHash = runCatching { (hash.clone() as MessageDigest).digest().toHex() }.getOrNull()
                                     if (checkpointHash != null) dao.item(requireNotNull(item).copy(bytes = bytes, hash = checkpointHash))
                                 }
-                                dao.task((dao.task(task) ?: return@runBlocking).copy(bytes = bytes, totalBytes = sourceEntry.size ?: -1, speed = (bytes - resumeOffset) * 1000 / maxOf(1, now - started), message = if (resumeOffset > 0) "이어받는 중" else "전송 중", updated = now)).also { dao.task(task)?.let(onProgress) }
+                                if (dao.progress(task, bytes, sourceEntry.size ?: -1, (bytes - resumeOffset) * 1000 / maxOf(1, now - started), if (resumeOffset > 0) "이어받는 중" else "전송 중", now) > 0) dao.task(task)?.let(onProgress)
                             }
                         }
                     }
@@ -393,7 +393,7 @@ class OperationEngine(
                 }
                 val sourceHash = hash.digest().toHex()
                 if (!revision.matches(src.stat(source).revision)) throw StorageException(StorageError.CONFLICT, "읽는 동안 원본이 변경되었습니다.")
-                dao.task((dao.task(task) ?: error("작업 기록 없음")).copy(message = "SHA-256 내용 검증 중", speed = 0)).also { dao.task(task)?.let(onProgress) }
+                if (dao.progressMessage(task, "SHA-256 내용 검증 중") > 0) dao.task(task)?.let(onProgress)
                 if (digest(dest, stage, null) != sourceHash) throw StorageException(StorageError.CONFLICT, "내용 검증에 실패했습니다. 원본을 보존했습니다.")
                 item = item.copy(phase = "VERIFIED", hash = sourceHash, bytes = sourceEntry.size ?: 0); dao.item(item)
             }
