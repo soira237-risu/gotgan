@@ -2,6 +2,8 @@ package com.quickfiles.app
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import com.quickfiles.app.ui.FilmstripItemBounds
+import com.quickfiles.app.ui.centeredFilmstripIndex
 import com.quickfiles.app.ui.imagePageTurn
 import com.quickfiles.app.ui.imagePanBounds
 import com.quickfiles.app.ui.shouldDismissImage
@@ -37,5 +39,22 @@ class ImageGestureTest {
         assertEquals(0, imagePageTurn(-100f, 80f, -3000f, 1f))
         assertEquals(0, imagePageTurn(-80f, 0f, 0f, 3f))
         assertEquals(-1, imagePageTurn(230f, 0f, 0f, 3f))
+    }
+    @Test fun filmstripPicksTheThumbnailClosestToViewportCenter() {
+        assertNull(centeredFilmstripIndex(emptyList(), 50))
+        val items = listOf(
+            FilmstripItemBounds(0, -120, 90),
+            FilmstripItemBounds(1, -20, 90),
+            FilmstripItemBounds(2, 80, 140),
+            FilmstripItemBounds(3, 230, 90),
+        )
+        // Center at 150 falls directly inside item 2 (midpoint 150).
+        assertEquals(2, centeredFilmstripIndex(items, 150))
+        // Center shifted left to 20 picks item 1 (midpoint 25).
+        assertEquals(1, centeredFilmstripIndex(items, 20))
+        // Center shifted past the right edge clamps to the last visible item.
+        assertEquals(3, centeredFilmstripIndex(items, 500))
+        // Center shifted past the left edge clamps to the first visible item.
+        assertEquals(0, centeredFilmstripIndex(items, -300))
     }
 }

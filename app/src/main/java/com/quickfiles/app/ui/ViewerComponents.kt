@@ -5,6 +5,13 @@ import androidx.compose.foundation.gestures.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -69,6 +76,9 @@ internal fun TextDocumentView(preview: PreviewState, model: ExplorerViewModel) {
     val doc = preview.document ?: return
     val settings by model.settings.collectAsStateWithLifecycle()
     var search by rememberSaveable(preview.entry.id) { mutableStateOf("") }
+    var searchOpen by rememberSaveable(preview.entry.id) { mutableStateOf(false) }
+    val searchFocus = remember { FocusRequester() }
+    LaunchedEffect(searchOpen) { if (searchOpen) searchFocus.requestFocus() }
     var editing by remember(preview.entry.id) { mutableStateOf(preview.draft != null) }
     var changed by remember { mutableStateOf(false) }
     var saveAs by remember { mutableStateOf(false) }
@@ -81,13 +91,20 @@ internal fun TextDocumentView(preview: PreviewState, model: ExplorerViewModel) {
     LaunchedEffect(text, editing) { if (editing) delay(DRAFT_PUSH_MS); model.draft(if (editing) text else null, preview.entry.id) }
     val latestDraft by rememberUpdatedState(if (editing) text else null)
     DisposableEffect(model, preview.entry.id) { val id = preview.entry.id; onDispose { model.draft(latestDraft, id) } }
-    val lines by produceState<List<String>>(emptyList(), preview.decodedText, search) {
-        value = withContext(Dispatchers.Default) { preview.decodedText.lineSequence().flatMap { if (it.length > 4096) it.chunked(4096).asSequence() else sequenceOf(it) }.filter { search.isEmpty() || it.contains(search, true) }.toList() }
+    // Rows are split once per text; a search waits for a pause in typing, and a superseded scan stops at its next check.
+    val rows by produceState<List<String>?>(null, preview.decodedText) { value = withContext(Dispatchers.Default) { textRows(preview.decodedText) } }
+    val lines by produceState<List<String>>(emptyList(), rows, search) {
+        val all = rows ?: return@produceState
+        if (search.isNotEmpty()) delay(TEXT_SEARCH_DEBOUNCE_MS)
+        value = withContext(Dispatchers.Default) { searchTextRows(all, search) }
     }
     Column(Modifier.fillMaxSize()) {
         // Reading controls as one row of chips: encoding and wrap are choices, text size steps with A− / A＋.
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically) {
+            FilterChip(searchOpen || search.isNotEmpty(), {
+                if (searchOpen) { search = ""; searchOpen = false } else searchOpen = true
+            }, label = { Text("검색") }, leadingIcon = { Icon(Symbols.Search, null, Modifier.size(16.dp)) }, shape = CircleShape)
             FilterChip(!preview.cp949, { model.encoding(false) }, label = { Text("자동 인코딩") }, shape = CircleShape)
             FilterChip(preview.cp949, { model.encoding(true) }, label = { Text("CP949") }, shape = CircleShape)
             FilterChip(settings.wrapText, { model.saveSettings(settings.copy(wrapText = !settings.wrapText)) }, label = { Text(if (settings.wrapText) "줄바꿈 켬" else "줄바꿈 끔") }, shape = CircleShape)
@@ -104,37 +121,46 @@ internal fun TextDocumentView(preview: PreviewState, model: ExplorerViewModel) {
                         .border(1.dp, MaterialTheme.colorScheme.outline, androidx.compose.foundation.shape.CircleShape)) }))
             }
         }
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (doc.start > 0) PillButton("이전 부분", { model.readMoreText(previous = true) })
-            if (!doc.complete) PillButton("다음 1MiB 이어 읽기", { model.readMoreText() })
-            if (preview.entry.isEditableText && (preview.entry.size ?: Long.MAX_VALUE) <= TextDocument.EDIT_LIMIT) {
-                if (!doc.complete || doc.start > 0) PillButton("편집용 전체 읽기", { model.readMoreText(true) })
-                else PillButton("편집", { text = preview.decodedText; editing = true }, primary = true)
+        val canEdit = preview.entry.isEditableText && (preview.entry.size ?: Long.MAX_VALUE) <= TextDocument.EDIT_LIMIT
+        if (doc.start > 0 || !doc.complete || canEdit) {
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (doc.start > 0) PillButton("이전 부분", { model.readMoreText(previous = true) })
+                if (!doc.complete) PillButton("다음 1MiB 이어 읽기", { model.readMoreText() })
+                if (canEdit) {
+                    if (!doc.complete || doc.start > 0) PillButton("편집용 전체 읽기", { model.readMoreText(true) })
+                    else PillButton("편집", { text = preview.decodedText; editing = true }, primary = true)
+                }
             }
         }
         if (!doc.complete || doc.start > 0) Text("${formatBytes(doc.start)} ~ ${formatBytes(doc.start + doc.bytes.size)} 부분을 읽고 있습니다.", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
-        OutlinedTextField(search, { search = it }, placeholder = { Text("읽은 내용에서 검색") }, singleLine = true, shape = CircleShape, leadingIcon = { Icon(Symbols.Search, null) }, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics { contentDescription = "읽은 내용에서 검색" })
-        if (search.isNotEmpty()) Text("일치하는 줄 ${lines.size}개", Modifier.padding(horizontal = 16.dp))
+        if (searchOpen || search.isNotEmpty()) {
+            OutlinedTextField(search, { search = it }, placeholder = { Text("읽은 내용에서 검색") }, singleLine = true, shape = CircleShape,
+                leadingIcon = { Icon(Symbols.Search, null) },
+                trailingIcon = { IconButton({ search = ""; searchOpen = false }) { Icon(Symbols.Close, "검색 닫기") } },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).focusRequester(searchFocus).semantics { contentDescription = "읽은 내용에서 검색" })
+        }
+        if (search.isNotEmpty()) Text("일치하는 줄 ${lines.size}개", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         val scroll = remember(preview.entry.id, preview.cp949, search, doc.start) { LazyListState() }
         val (paperColor, body) = paperColors(settings.textPaper, MaterialTheme.colorScheme.background, MaterialTheme.colorScheme.onSurface, LocalThemeExtras.current)
         LazyColumn(state = scroll, modifier = Modifier.weight(1f).fillMaxWidth().background(paperColor).testTag("text-preview").then(if (settings.wrapText) Modifier else Modifier.horizontalScroll(rememberScrollState())), contentPadding = PaddingValues(16.dp)) {
-            items(lines.size) { index -> Text(lines[index].ifEmpty { " " }, color = body, fontFamily = FontFamily.Monospace, fontSize = settings.textSize.sp, softWrap = settings.wrapText) }
+            items(lines.size, key = { it }, contentType = { "line" }) { index -> Text(lines[index].ifEmpty { " " }, color = body, fontFamily = FontFamily.Monospace, fontSize = settings.textSize.sp, softWrap = settings.wrapText) }
         }
     }
-    if (editing) Dialog(onDismissRequest = { if (text != preview.decodedText) discard = true else editing = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize().systemBarsPadding()) { Column(Modifier.fillMaxSize().imePadding().padding(12.dp)) {
+    if (editing) Dialog(onDismissRequest = { if (text != preview.decodedText) discard = true else editing = false }, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        Surface(Modifier.fillMaxSize()) { Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(12.dp)) {
             Text("${preview.entry.name} · ${doc.charset.displayName()}")
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = { if (text != preview.decodedText) discard = true else editing = false }) { Text("취소") }
-                TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = { scope.launch { try { if (model.textUnchanged()) model.saveText(text) else changed = true } catch (e: Exception) { model.notice(readableError(e)) } } }) { Text("저장") }
-                TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = { scope.launch { try { if (model.textUnchanged()) model.saveText(text, true) else changed = true } catch (e: Exception) { model.notice(readableError(e)) } } }) { Text("UTF-8 저장") }
-                TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = { saveAs = true }) { Text("다른 이름") }
+                TextButton(shapes = capsuleButtonShapes(), onClick = { if (text != preview.decodedText) discard = true else editing = false }) { Text("취소") }
+                TextButton(shapes = capsuleButtonShapes(), onClick = { scope.launch { try { if (model.textUnchanged()) model.saveText(text) else changed = true } catch (e: Exception) { model.notice(readableError(e)) } } }) { Text("저장") }
+                TextButton(shapes = capsuleButtonShapes(), onClick = { scope.launch { try { if (model.textUnchanged()) model.saveText(text, true) else changed = true } catch (e: Exception) { model.notice(readableError(e)) } } }) { Text("UTF-8 저장") }
+                TextButton(shapes = capsuleButtonShapes(), onClick = { saveAs = true }) { Text("다른 이름") }
             }
             OutlinedTextField(text, { text = it }, modifier = Modifier.fillMaxWidth().weight(1f).semantics { contentDescription = "텍스트 편집 내용" }, textStyle = LocalTextStyle.current.copy(fontSize = settings.textSize.sp, fontFamily = FontFamily.Monospace))
         } }
-        if (changed) AlertDialog(onDismissRequest = { changed = false }, title = { Text("외부에서 변경된 파일") }, text = { Text("원본을 덮어쓰지 않습니다. 다시 열거나 편집한 내용을 다른 이름으로 저장하세요.") }, confirmButton = { TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = { changed = false; saveAs = true }) { Text("다른 이름 저장") } }, dismissButton = { TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = { changed = false; editing = false; model.open(preview.entry) }) { Text("다시 열기") } })
-        if (saveAs) AlertDialog(onDismissRequest = { saveAs = false }, title = { Text("다른 이름으로 저장") }, text = { OutlinedTextField(newName, { newName = it }, singleLine = true, label = { Text("새 파일 이름") }) }, confirmButton = { TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = { model.saveText(text, newName = newName); saveAs = false }) { Text("저장") } }, dismissButton = { TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = { saveAs = false }) { Text("취소") } })
-        if (discard) AlertDialog(onDismissRequest = { discard = false }, title = { Text("편집 내용 버리기") }, text = { Text("저장하지 않은 변경 내용을 버릴까요?") }, confirmButton = { TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = { discard = false; editing = false }) { Text("버리기") } }, dismissButton = { TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = { discard = false }) { Text("계속 편집") } })
+        if (changed) AlertDialog(onDismissRequest = { changed = false }, title = { Text("외부에서 변경된 파일") }, text = { Text("원본을 덮어쓰지 않습니다. 다시 열거나 편집한 내용을 다른 이름으로 저장하세요.") }, confirmButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { changed = false; saveAs = true }) { Text("다른 이름 저장") } }, dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { changed = false; editing = false; model.open(preview.entry) }) { Text("다시 열기") } })
+        if (saveAs) AlertDialog(onDismissRequest = { saveAs = false }, title = { Text("다른 이름으로 저장") }, text = { OutlinedTextField(newName, { newName = it }, singleLine = true, label = { Text("새 파일 이름") }) }, confirmButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { model.saveText(text, newName = newName); saveAs = false }) { Text("저장") } }, dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { saveAs = false }) { Text("취소") } })
+        if (discard) AlertDialog(onDismissRequest = { discard = false }, title = { Text("편집 내용 버리기") }, text = { Text("저장하지 않은 변경 내용을 버릴까요?") }, confirmButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { discard = false; editing = false }) { Text("버리기") } }, dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { discard = false }) { Text("계속 편집") } })
     }
 }
 
@@ -167,23 +193,39 @@ internal fun PdfDocumentView(preview: PreviewState, model: ExplorerViewModel) {
     val dark = LocalThemeExtras.current.dark
     var tone by rememberSaveable(dark) { mutableStateOf(if (dark) PageTone.DIM else PageTone.ORIGINAL) }
     LaunchedEffect(preview.entry.id) {
-        val saved = model.graph.dao.saved("pdf:${preview.entry.id}")?.value?.toIntOrNull() ?: 0
-        if (pdf.pages > 0) list.scrollToItem(saved.coerceIn(0, pdf.pages - 1))
-        snapshotFlow { list.firstVisibleItemIndex }.distinctUntilChanged().collect { index -> model.graph.dao.save(SavedValue("pdf:${preview.entry.id}", index.toString())) }
+        val key = "pdf:${preview.entry.id}"
+        val saved = model.graph.dao.saved(key)?.value?.toIntOrNull()
+        if (saved != null && pdf.pages > 0) list.scrollToItem(saved.coerceIn(0, pdf.pages - 1))
+        persistPdfPages(snapshotFlow { list.firstVisibleItemIndex }, initialSaved = saved) { index ->
+            model.graph.dao.save(SavedValue(key, index.toString()))
+        }
     }
+    val focusManager = LocalFocusManager.current
+    fun jumpToInput() {
+        focusManager.clearFocus()
+        val target = ((page.toIntOrNull() ?: 1) - 1).coerceIn(0, (pdf.pages - 1).coerceAtLeast(0))
+        scope.launch {
+            // A distant jump scrolls straight to the page instead of composing every page in between.
+            if (kotlin.math.abs(target - list.firstVisibleItemIndex) > 3) list.scrollToItem(target)
+            else list.animateScrollToItem(target)
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
     // Toolbar: page jump, zoom and page tone as capsules, matching the other viewers.
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(page, { page = it.filter(Char::isDigit) }, label = { Text("${currentPage} / ${pdf.pages}") }, singleLine = true, shape = CircleShape,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+            keyboardActions = KeyboardActions(onGo = { jumpToInput() }),
             modifier = Modifier.width(112.dp).testTag("pdf-page-input").semantics { contentDescription = "이동할 PDF 페이지" })
-        PillButton("이동", { scope.launch { list.animateScrollToItem(((page.toIntOrNull() ?: 1) - 1).coerceIn(0, (pdf.pages - 1).coerceAtLeast(0))) } })
+        PillButton("이동", ::jumpToInput)
         GlassIconButton(Symbols.ZoomOut, "PDF 축소", { scale = (scale - 0.25f).coerceAtLeast(1f) }, enabled = scale > 1f)
         GlassIconButton(Symbols.ZoomIn, "PDF 확대", { scale = (scale + 0.25f).coerceAtMost(3f) }, enabled = scale < 3f)
         PillButton(tone.label, { tone = PageTone.entries[(tone.ordinal + 1) % PageTone.entries.size] },
             Modifier.testTag("pdf-page-tone").semantics { contentDescription = "페이지 밝기: ${tone.label}" }, icon = Symbols.Contrast)
     }
-    // Two fingers zoom the pages (1x-3x); one finger still scrolls. The parent sees the gesture first so the list does not scroll mid-pinch.
-    BoxWithConstraints(Modifier.fillMaxSize().pointerInput(Unit) {
+    // Two fingers zoom the pages (1x-3x); double-tap toggles 1x <-> 2x; one finger still scrolls.
+    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().pointerInput(Unit) {
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false)
             do {
@@ -195,6 +237,8 @@ internal fun PdfDocumentView(preview: PreviewState, model: ExplorerViewModel) {
                 }
             } while (event.changes.any { it.pressed })
         }
+    }.pointerInput(Unit) {
+        detectTapGestures(onDoubleTap = { scale = if (scale > 1.1f) 1f else 2f })
     }) {
     // Pages fit the screen width at 1x and stay centred; zooming widens them and scrolls sideways.
     val pageWidth = (maxWidth - 24.dp) * scale
@@ -206,7 +250,7 @@ internal fun PdfDocumentView(preview: PreviewState, model: ExplorerViewModel) {
     var typicalRatio by remember(pdf) { mutableFloatStateOf(1.414f) }
     LazyColumn(state = list, modifier = Modifier.fillMaxSize().testTag("pdf-pages"), verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(bottom = 24.dp)) {
-        items(pdf.pages) { index ->
+        items(pdf.pages, key = { it }, contentType = { "page" }) { index ->
             var bitmap by remember(pdf, index) { mutableStateOf<android.graphics.Bitmap?>(null) }
             var error by remember { mutableStateOf<String?>(null) }
             // A sharper copy replaces the shown one only once it is ready.
@@ -231,6 +275,12 @@ internal fun PdfDocumentView(preview: PreviewState, model: ExplorerViewModel) {
         }
     }
     }
+    if (pdf.pages > 1) {
+        PageScrubber((currentPage - 1).coerceIn(0, pdf.pages - 1), pdf.pages) { target ->
+            scope.launch { list.scrollToItem(target) }
+        }
+    }
+    }
 }
 
 /**
@@ -244,28 +294,32 @@ internal fun PageScrubber(page: Int, pages: Int, onPage: (Int) -> Unit) {
     val shown = (dragging ?: page.toFloat()).let { kotlin.math.round(it).toInt() }
     val glass = LocalGlass.current
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
-        // Slider track: row padding 16 + label 28 + gap 8 + thumb inset 10 on each side.
+        val boxWidth = maxWidth
         val trackStart = 62.dp
-        val track = maxWidth - trackStart * 2
+        val track = (boxWidth - trackStart * 2).coerceAtLeast(0.dp)
         Column {
-            Box(Modifier.height(44.dp).fillMaxWidth()) {
+            Box(Modifier.heightIn(min = 44.dp).fillMaxWidth()) {
                 if (dragging != null) {
                     val fraction = if (pages > 1) shown / (pages - 1f) else 0f
-                    Box(Modifier.offset(x = trackStart + track * fraction - 32.dp).width(64.dp).height(40.dp)
-                        .glass(glass, MaterialTheme.shapes.medium, GlassLevel.THICK).semantics { contentDescription = "${shown + 1}쪽" },
+                    val bubbleWidth = 72.dp
+                    val rawX = trackStart + track * fraction - bubbleWidth / 2
+                    val clampedX = rawX.coerceIn(0.dp, (boxWidth - bubbleWidth).coerceAtLeast(0.dp))
+                    Box(Modifier.offset(x = clampedX).widthIn(min = bubbleWidth).heightIn(min = 40.dp)
+                        .glass(glass, MaterialTheme.shapes.medium, GlassLevel.THICK).padding(horizontal = 10.dp, vertical = 6.dp)
+                        .semantics { contentDescription = "${shown + 1}쪽" },
                         contentAlignment = Alignment.Center) {
-                        Text("${shown + 1}쪽", style = MaterialTheme.typography.labelLarge)
+                        Text("${shown + 1}쪽", style = MaterialTheme.typography.labelLarge, maxLines = 1)
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().height(52.dp).glass(glass).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically,
+            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).glass(glass).padding(horizontal = 16.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("${shown + 1}", Modifier.width(28.dp), style = MaterialTheme.typography.labelMedium)
-                Slider(dragging ?: page.toFloat(), { dragging = it }, Modifier.weight(1f).testTag("archive-page-slider")
+                Text("${shown + 1}", Modifier.widthIn(min = 28.dp), style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                ValueSlider(dragging ?: page.toFloat(), { dragging = it }, Modifier.weight(1f).testTag("archive-page-slider")
                     .semantics { contentDescription = "쪽 이동"; stateDescription = "${shown + 1}쪽 / ${pages}쪽" },
                     valueRange = 0f..(pages - 1).toFloat().coerceAtLeast(1f),
                     onValueChangeFinished = { val target = shown; dragging = null; if (target != page) onPage(target) })
-                Text("$pages", Modifier.width(28.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("$pages", Modifier.widthIn(min = 28.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             }
         }
     }
@@ -277,9 +331,16 @@ internal fun ArchiveDocumentView(preview: PreviewState, model: ExplorerViewModel
     val selected = preview.archiveSelected
     val members = remember(archive) { archive.entries.associateBy { it.name } }
     val current = members[preview.archiveCurrent]
-    var bytes by remember(current) { mutableStateOf<ByteArray?>(null) }
+    // Tiny bounded 3-page cache so swiping through CBZ/ZIP comic pages flips without flashing a progress bar.
+    val pageCache = remember(archive) {
+        object : LinkedHashMap<String, ByteArray>(6, .75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?) = size > 3
+        }
+    }
+    var bytes by remember(current) { mutableStateOf<ByteArray?>(current?.let { synchronized(pageCache) { pageCache[it.name] } }) }
     var error by remember(current) { mutableStateOf<String?>(null) }
     var cp949 by remember { mutableStateOf(false) }
+    var chromeVisible by rememberSaveable(preview.entry.id) { mutableStateOf(true) }
     var extract by remember { mutableStateOf(false) }
     var folder by remember { mutableStateOf(archiveStem(preview.entry.name) + "_extracted") }
     val images = remember(archive) { archive.entries.filter { !it.isDirectory && FileFormats.isImage(it.name) } }
@@ -297,32 +358,64 @@ internal fun ArchiveDocumentView(preview: PreviewState, model: ExplorerViewModel
         val item = current ?: return@LaunchedEffect
         try {
             if (!FileFormats.isImage(item.name) && !FileFormats.isText(item.name)) { error = "압축파일 안에서는 지원되는 이미지와 텍스트를 볼 수 있습니다."; return@LaunchedEffect }
-            bytes = archive.preview(item, if (FileFormats.isText(item.name)) TextDocument.EDIT_LIMIT else IMAGE_LIMIT.toInt())
+            val loaded = synchronized(pageCache) { pageCache[item.name] } ?: archive.preview(item, if (FileFormats.isText(item.name)) TextDocument.EDIT_LIMIT else IMAGE_LIMIT.toInt()).also {
+                if (FileFormats.isImage(item.name) && it.size <= 16 * 1024 * 1024) synchronized(pageCache) { pageCache[item.name] = it }
+            }
+            bytes = loaded
+            // Preload adjacent comic image pages quietly in the background for snappy swipes.
+            val pageIndex = images.indexOf(item)
+            if (pageIndex >= 0) {
+                for (delta in listOf(1, -1)) {
+                    val neighbor = images.getOrNull(pageIndex + delta) ?: continue
+                    val cached = synchronized(pageCache) { pageCache.containsKey(neighbor.name) }
+                    if (!cached) {
+                        runCatching { archive.preview(neighbor, IMAGE_LIMIT.toInt()) }.getOrNull()?.let { data ->
+                            if (data.size <= 16 * 1024 * 1024) synchronized(pageCache) { pageCache[neighbor.name] = data }
+                        }
+                    }
+                }
+            }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = readableError(e) }
     }
     Column(Modifier.fillMaxSize()) {
         if (current != null) {
             val item = current!!
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PillButton("내부 목록", { model.archivePage(null) }, icon = Symbols.ViewList)
-                val index = images.indexOf(item)
-                PillButton("이전", { model.archivePage(images.getOrNull(index - 1)?.name) }, enabled = index > 0, icon = Symbols.ChevronLeft)
-                PillButton("다음", { model.archivePage(images.getOrNull(index + 1)?.name) }, enabled = index >= 0 && index + 1 < images.size, icon = Symbols.ChevronRight)
-                if (FileFormats.isText(item.name)) PillButton(if (cp949) "CP949" else "자동 인코딩", { cp949 = !cp949 })
-            }
-            Text(item.name, Modifier.padding(horizontal = 20.dp, vertical = 4.dp), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val pageIndex = images.indexOf(item)
-            if (pageIndex >= 0 && images.size > 1) PageScrubber(pageIndex, images.size) { model.archivePage(images[it].name) }
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            val prevEntry = if (pageIndex > 0) images[pageIndex - 1] else null
+            val nextEntry = if (pageIndex >= 0 && pageIndex + 1 < images.size) images[pageIndex + 1] else null
+            if (chromeVisible || FileFormats.isText(item.name)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PillButton("내부 목록", { model.archivePage(null) }, icon = Symbols.ViewList)
+                    PillButton("이전", { prevEntry?.let { model.archivePage(it.name) } }, enabled = prevEntry != null, icon = Symbols.ChevronLeft)
+                    PillButton("다음", { nextEntry?.let { model.archivePage(it.name) } }, enabled = nextEntry != null, icon = Symbols.ChevronRight)
+                    if (FileFormats.isText(item.name)) PillButton(if (cp949) "CP949" else "자동 인코딩", { cp949 = !cp949 })
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(item.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (pageIndex >= 0 && images.size > 1) Text("${pageIndex + 1} / ${images.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
             bytes?.let { content ->
                 if (FileFormats.isText(item.name)) {
                     val lines by produceState<List<String>>(emptyList(), content, cp949) {
                         value = withContext(Dispatchers.Default) { TextPreview(content, false).decode(cp949).lineSequence().flatMap { if (it.length > 4096) it.chunked(4096).asSequence() else sequenceOf(it) }.toList() }
                     }
-                    LazyColumn { items(lines) { Text(it.ifEmpty { " " }, Modifier.padding(horizontal = 16.dp), fontFamily = FontFamily.Monospace) } }
-                } else AnimatedAssetImage(content, model, Modifier.fillMaxWidth().weight(1f), sourceName = item.name)
-            } ?: if (error == null) LinearProgressIndicator(Modifier.fillMaxWidth()) else Unit
+                    LazyColumn(Modifier.weight(1f)) { items(lines) { Text(it.ifEmpty { " " }, Modifier.padding(horizontal = 16.dp), fontFamily = FontFamily.Monospace) } }
+                } else AnimatedAssetImage(
+                    content, model, Modifier.fillMaxWidth().weight(1f),
+                    previous = prevEntry?.let { prev -> { model.archivePage(prev.name) } },
+                    next = nextEntry?.let { next -> { model.archivePage(next.name) } },
+                    onTap = { chromeVisible = !chromeVisible },
+                    sourceName = item.name,
+                )
+            } ?: Box(Modifier.fillMaxWidth().weight(1f)) {
+                if (error == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+            if ((chromeVisible || FileFormats.isText(item.name)) && pageIndex >= 0 && images.size > 1) {
+                PageScrubber(pageIndex, images.size) { model.archivePage(images[it].name) }
+            }
         } else {
             // Members read like the trash list: name and size on the left, the selection circle on the right; tapping the name opens it.
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -358,8 +451,8 @@ internal fun ArchiveDocumentView(preview: PreviewState, model: ExplorerViewModel
             } }
         }
     }
-    if (extract) AlertDialog(onDismissRequest = { extract = false }, title = { Text("새 폴더에 압축 해제") }, text = { OutlinedTextField(folder, { folder = it }, label = { Text("만들 폴더 이름") }) }, confirmButton = { TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = {
+    if (extract) AlertDialog(onDismissRequest = { extract = false }, title = { Text("새 폴더에 압축 해제") }, text = { OutlinedTextField(folder, { folder = it }, label = { Text("만들 폴더 이름") }) }, confirmButton = { TextButton(shapes = capsuleButtonShapes(), onClick = {
         runCatching { requireFileName(folder); model.graph.workspace.prepare(PendingTransfer(if (model.tabId == "A") 0 else 1, listOf(preview.entry.location), false, preview.entry.location.parent(), selected.toList(), folder)) }.onFailure { model.notice(it.message) }
         extract = false
-    }) { Text("목적지 확인") } }, dismissButton = { TextButton(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), onClick = { extract = false }) { Text("취소") } })
+    }) { Text("목적지 확인") } }, dismissButton = { TextButton(shapes = capsuleButtonShapes(), onClick = { extract = false }) { Text("취소") } })
 }

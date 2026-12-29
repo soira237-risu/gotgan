@@ -14,6 +14,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.createSavedStateHandle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.quickfiles.app.storage.Incoming
@@ -23,6 +24,8 @@ import com.quickfiles.app.ui.PendingTransfer
 import com.quickfiles.app.ui.PickRequest
 import com.quickfiles.app.ui.WorkspaceScreen
 import com.quickfiles.app.ui.theme.GotganTheme
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var hasStorageAccess by mutableStateOf(false)
@@ -107,8 +110,9 @@ class MainActivity : ComponentActivity() {
         // A special permission is granted/revoked outside the app, not through a runtime dialog.
         hasStorageAccess = Environment.isExternalStorageManager()
         if (hasStorageAccess) settingsUnavailable = false
+        com.quickfiles.app.ui.UiDateFormats.invalidate()
         // Free space and volumes may have changed while away, e.g. after formatting in system settings.
-        AppGraph.get(this).repository.volumes.refresh()
+        AppGraph.get(this).repository.volumes.refreshAsync()
         // Files may have arrived from other apps while away; open phone folders show them without a manual refresh.
         models.forEach { it.revalidate() }
     }
@@ -142,25 +146,36 @@ class MainActivity : ComponentActivity() {
     /** Share ("곳간에 저장") asks where to save; "open with 곳간" shows the file in the built-in viewer. */
     private fun receive(intent: Intent?) {
         intent ?: return
-        val owner = activeIndex()
-        val model = models[owner]
-        com.quickfiles.app.ui.FolderShortcuts.location(intent)?.let { model.openShortcut(it); return }
-        when (intent.action) {
-            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
-                val streams = if (intent.action == Intent.ACTION_SEND) listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
-                    else IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty().filterNotNull()
-                val items: List<Incoming> = streams.map { Incoming.Content(it) }.ifEmpty {
-                    intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.takeIf { it.isNotBlank() }
-                        ?.let { listOf(Incoming.Text(it, intent.getStringExtra(Intent.EXTRA_SUBJECT))) }.orEmpty()
+        val shortcut = com.quickfiles.app.ui.FolderShortcuts.location(intent)
+        val action = intent.action
+        if (shortcut == null && action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE && action != Intent.ACTION_VIEW) return
+        // Wait until WorkspaceController restores the saved active tab, so cold-start intents target the right tab.
+        val copy = Intent(intent)
+        lifecycleScope.launch {
+            AppGraph.get(this@MainActivity).workspace.state.first { it.ready }
+            val owner = activeIndex()
+            val model = models[owner]
+            shortcut?.let { model.openShortcut(it); return@launch }
+            when (copy.action) {
+                Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
+                    val extras = if (copy.action == Intent.ACTION_SEND) listOfNotNull(IntentCompat.getParcelableExtra(copy, Intent.EXTRA_STREAM, Uri::class.java))
+                        else IntentCompat.getParcelableArrayListExtra(copy, Intent.EXTRA_STREAM, Uri::class.java).orEmpty().filterNotNull()
+                    val streams = extras.ifEmpty {
+                        copy.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } }.orEmpty()
+                    }
+                    val items: List<Incoming> = streams.map { Incoming.Content(it) }.ifEmpty {
+                        copy.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.takeIf { it.isNotBlank() }
+                            ?.let { listOf(Incoming.Text(it, copy.getStringExtra(Intent.EXTRA_SUBJECT))) }.orEmpty()
+                    }
+                    if (items.isEmpty()) { model.notice("받은 내용이 없습니다."); return@launch }
+                    model.receive(items, "곳간에 저장") { locations ->
+                        AppGraph.get(this@MainActivity).workspace.prepare(PendingTransfer(owner, locations, move = false, received = true))
+                    }
                 }
-                if (items.isEmpty()) { model.notice("받은 내용이 없습니다."); return }
-                model.receive(items, "곳간에 저장") { locations ->
-                    AppGraph.get(this).workspace.prepare(PendingTransfer(owner, locations, move = false, received = true))
+                Intent.ACTION_VIEW -> {
+                    val uri = copy.data ?: return@launch
+                    model.receive(listOf(Incoming.Content(uri)), "곳간으로 열기") { locations -> model.openReceived(locations.single()) }
                 }
-            }
-            Intent.ACTION_VIEW -> {
-                val uri = intent.data ?: return
-                model.receive(listOf(Incoming.Content(uri)), "곳간으로 열기") { locations -> model.openReceived(locations.single()) }
             }
         }
     }

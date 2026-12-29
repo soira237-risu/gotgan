@@ -47,9 +47,10 @@ class SmbProvider(
     @Volatile private var share: DiskShare? = null
 
     override suspend fun list(location: StorageLocation): List<FileEntry> = smb { share ->
-        val path = path(location)
-        if (!share.getFileInformation(path).standardInformation.isDirectory) throw StorageException(StorageError.UNSUPPORTED, "폴더가 아닙니다.")
-        share.list(path).filter { it.fileName != "." && it.fileName != ".." }.map { item ->
+        // smbj opens the path as a directory (FILE_DIRECTORY_FILE), so the server itself refuses a file in that same open;
+        // a separate stat first would only add three round trips, even when smbj answers a repeat listing from its directory-lease cache.
+        val items = try { share.list(path(location)) } catch (e: SMBApiException) { throw listFailure(e) }
+        items.filter { it.fileName != "." && it.fileName != ".." }.map { item ->
             val directory = item.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L
             entry(location.child(item.fileName), item.fileName, directory, item.endOfFile, item.lastWriteTime.toEpochMillis(), item.changeTime.windowsTimeStamp)
         }
@@ -103,10 +104,9 @@ class SmbProvider(
             var count = 0L
             runInterruptible(Dispatchers.IO) {
                 input().use { source ->
-                    val buffer = ByteArray(256 * 1024)
+                    val buffer = ByteArray(UPLOAD_CHUNK)
                     while (true) {
-                        context.ensureActive()
-                        val n = source.read(buffer)
+                        val n = fillFrom(source, buffer) { context.ensureActive() }
                         if (n < 0) break
                         var written = 0
                         while (written < n) written += file.write(buffer, count + written, written, n - written).toInt()
@@ -167,7 +167,7 @@ class SmbProvider(
             catch (e: Exception) {
                 // A dropped connection (sleep, network change) is retried once on a fresh one.
                 if (attempt == 1 || current.isConnected) throw mapped(e)
-                close()
+                connecting.withLock { if (share === current) close() }
             }
         }
         error("unreachable")
@@ -210,6 +210,29 @@ class SmbProvider(
     }
 
     companion object {
+        /** Bytes per SMB write call; smbj splits larger calls by the server's MaxWriteSize, so an upload sends one write per MiB instead of one per source read. */
+        internal const val UPLOAD_CHUNK = 1024 * 1024
+
+        /**
+         * Reads [input] until [buffer] is full or the stream ends, calling [check] before each read so a slow source stays cancellable.
+         * Network sources (okhttp, DigestInputStream) hand out at most 8 KiB per read; writing each read on its own cost one SMB round trip per 8 KiB.
+         * Returns the bytes read, or -1 when the stream had already ended.
+         */
+        internal fun fillFrom(input: InputStream, buffer: ByteArray, check: () -> Unit = {}): Int {
+            var filled = 0
+            while (filled < buffer.size) {
+                check()
+                val n = input.read(buffer, filled, buffer.size - filled)
+                if (n < 0) return if (filled == 0) -1 else filled
+                filled += n
+            }
+            return filled
+        }
+
+        /** Listing a file fails with STATUS_NOT_A_DIRECTORY; only here is that "not a folder", so [mapped] stays unchanged for reads. */
+        internal fun listFailure(e: SMBApiException): Exception =
+            if (e.status == NtStatus.STATUS_NOT_A_DIRECTORY) StorageException(StorageError.UNSUPPORTED, "폴더가 아닙니다.", e) else mapped(e)
+
         fun mapped(e: Exception): Exception = when (e) {
             is StorageException, is CancellationException -> e
             is SMBApiException -> when (e.status) {

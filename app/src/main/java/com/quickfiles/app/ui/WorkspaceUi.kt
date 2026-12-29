@@ -90,8 +90,11 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
             val headerStates = listOf(rememberTopAppBarState(), rememberTopAppBarState())
             val selecting = state.selected.isNotEmpty()
             val showPlayer = player.visible && !selecting && workspace.pending == null
-            // Lists scroll under the floating dock; keep their last row reachable above it.
-            val bottomInset = (16 + 64 + 24 + (if (showPlayer) 64 else 0) + (if (workspace.pending != null) 56 else 0)).dp
+            val imeVisible = WindowInsets.isImeVisible
+            val showPicker = active.picker != null && workspace.panel == null
+            // Lists scroll under the floating dock; keep their last row reachable above every visible bottom bar.
+            val bottomInset = if (imeVisible && !selecting) (24 + (if (showPicker) 64 else 0)).dp
+            else (16 + 64 + 24 + (if (showPlayer) 64 else 0) + (if (workspace.pending != null) 56 else 0) + (if (showPicker) 64 else 0)).dp
             // Two thresholds, so a header resting near half-collapsed cannot make the dock flicker between shapes.
             var collapsed by remember { mutableStateOf(false) }
             LaunchedEffect(workspace.active) {
@@ -125,9 +128,9 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                         enter = fadeIn(MaterialMotion.effects()) + expandVertically(MaterialMotion.spatial(), expandFrom = Alignment.Bottom),
                         exit = fadeOut(MaterialMotion.screenExit(100)) + shrinkVertically(MaterialMotion.spatial(), shrinkTowards = Alignment.Bottom)) {
                         val pending = workspace.pending ?: lastPending ?: return@AnimatedVisibility
-                        Row(Modifier.height(48.dp).glass(LocalGlass.current, behind = Modifier.backdropBlur())
-                            .clickable { controller.panel(if (pending.destination == null) "목적지 선택" else "목적지") }.padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("${pending.count}개 ${pending.label} 준비 · 목적지 확인", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Row(Modifier.heightIn(min = 48.dp).glass(LocalGlass.current, behind = Modifier.backdropBlur())
+                            .clickable { controller.panel(if (pending.destination == null) "목적지 선택" else "목적지") }.padding(horizontal = 18.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("${pending.count}개 ${pending.label} 준비 · 목적지 확인", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
                     val names = states.mapIndexed { index, folder -> folder.location?.let { it.path.substringAfterLast('/').ifEmpty { models[index].sourceName(it.sourceId) } } }
@@ -155,16 +158,17 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                     }) { shown ->
                         when (shown) {
                             DockMode.SELECTING -> {
-                                val selection = active.selection()
+                                val selection = remember(active, state.selected, state.entries, state.searchResults) { active.selection() }
+                                val fromVault = selection.any { it.location.sourceId == VAULT_SOURCE }
                                 val canModify = state.writable && selection.all { it.accessError == null && (isLocalSource(it.location.sourceId) || it.revision.strongEtag != null) }
                                 GlassSurface(Modifier.fillMaxWidth().testTag("selection-bar")) {
                                     Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 5.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                                        BarItem(Symbols.ContentCopy, "복사", { controller.prepare(PendingTransfer(workspace.active, selection.map { it.location }, false, states[1 - workspace.active].location)) }, Modifier.weight(1f))
+                                        BarItem(Symbols.ContentCopy, "복사", { controller.prepare(PendingTransfer(workspace.active, selection.map { it.location }, false, states[1 - workspace.active].location)) }, Modifier.weight(1f), enabled = !fromVault)
                                         BarItem(Symbols.DriveFileMove, "이동", { controller.prepare(PendingTransfer(workspace.active, selection.map { it.location }, true, states[1 - workspace.active].location)) }, Modifier.weight(1f), enabled = canModify)
                                         BarItem(Symbols.Delete, "휴지통", { haptics.performHapticFeedback(HapticFeedbackType.Confirm); active.enqueue("TRASH") }, Modifier.weight(1f), enabled = canModify)
                                         Box(Modifier.weight(1f)) {
                                             BarItem(Symbols.MoreHoriz, "더보기", { selectionMenu = true }, Modifier.fillMaxWidth())
-                                            DropdownMenu(selectionMenu, { selectionMenu = false }) {
+                                            StandardDropdownMenu(selectionMenu, { selectionMenu = false }) {
                                                 DropdownMenuItem({ Text("전체 선택") }, { active.selectAll(); selectionMenu = false })
                                                 DropdownMenuItem({ Text("선택 해제") }, { active.clearSelection(); selectionMenu = false })
                                                 DropdownMenuItem({ Text("이름 변경") }, { command = "이름 변경"; selectionMenu = false }, enabled = canModify && selection.size == 1)
@@ -200,11 +204,11 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
                                 }
                             }
                             DockMode.HIDDEN -> Spacer(Modifier.fillMaxWidth())
-                            DockMode.COMPACT -> CompactDock(dock, actions, player)
+                            DockMode.COMPACT -> CompactDock(dock, actions, player, first.graph.playback)
                             DockMode.EXPANDED -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 AnimatedVisibility(showPlayer, enter = fadeIn(MaterialMotion.effects()) + expandVertically(MaterialMotion.spatial(), expandFrom = Alignment.Bottom),
                                     exit = fadeOut(MaterialMotion.screenExit(100)) + shrinkVertically(MaterialMotion.spatial(), shrinkTowards = Alignment.Bottom)) {
-                                    MiniPlayer(player, actions)
+                                    MiniPlayer(player, first.graph.playback, actions)
                                 }
                                 ExpandedDock(dock, actions, running.size, progress, compact = collapsed) { dismiss ->
                                     ExplorerMenuItems(state, active, openPanel, { name -> command = name }) { action -> dismiss(); action() }
@@ -217,16 +221,24 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
             }
             previewOwner?.let { owner -> states[owner].preview?.let { preview -> if (preview.entry.isImage) PreviewScreen(preview, models[owner], backEnabled = workspace.panel == null) } }
             DocumentPreviewTransition(previewOwner, previewOwner?.let { states[it].preview }, previewOwner?.let { models[it] }, leavingDocument, backEnabled = workspace.panel == null)
-            // Confirmations pass by above the dock (or the viewer's bottom edge) instead of asking for a tap.
-            val snackbars = remember { SnackbarHostState() }
-            states.forEachIndexed { index, folder -> folder.toast?.let { toast -> LaunchedEffect(index, toast.id) {
-                try {
-                    val result = snackbars.showSnackbar(toast.message, toast.action, withDismissAction = true,
-                        duration = if (toast.action == null) SnackbarDuration.Short else SnackbarDuration.Long)
-                    if (result == SnackbarResult.ActionPerformed) toast.run?.invoke()
-                } finally { models[index].toastShown(toast.id) }
-            } } }
-            SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter).then(if (viewerOwner != null) Modifier.navigationBarsPadding().padding(bottom = 16.dp) else Modifier.padding(bottom = bottomInset - 16.dp))
+        }
+        // Shared across the main window and full-panel dialog windows so toasts fired inside panels remain visible.
+        val snackbars = remember { SnackbarHostState() }
+        states.forEachIndexed { index, folder -> folder.toast?.let { toast -> LaunchedEffect(index, toast.id) {
+            try {
+                val result = snackbars.showSnackbar(toast.message, toast.action, withDismissAction = true,
+                    duration = if (toast.action == null) SnackbarDuration.Short else SnackbarDuration.Long)
+                if (result == SnackbarResult.ActionPerformed) toast.run?.invoke()
+            } finally { models[index].toastShown(toast.id) }
+        } } }
+        if (workspace.ready) {
+            // Confirmations pass by above the dock (or the viewer's bottom edge) when no full-panel Dialog covers this window.
+            val panelOverlay = workspace.panel != null && workspace.panel !in SHEET_PANELS
+            val snackbarBottom = when {
+                WindowInsets.isImeVisible -> if (active.picker != null && workspace.panel == null) 80.dp else 16.dp
+                else -> (88 + (if (player.visible && state.selected.isEmpty() && workspace.pending == null) 64 else 0) + (if (workspace.pending != null) 56 else 0) + (if (active.picker != null && workspace.panel == null) 64 else 0)).dp
+            }
+            if (!panelOverlay) SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter).then(if (viewerOwner != null) Modifier.navigationBarsPadding().padding(bottom = 16.dp) else Modifier.padding(bottom = snackbarBottom))
                 .padding(horizontal = 16.dp).testTag("toast")) { data ->
                 Snackbar(data, shape = MaterialTheme.shapes.medium)
             }
@@ -241,21 +253,37 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
             CompositionLocalProvider(LocalSheetPresence provides SheetPresence(liveSheet == sheet) { if (leavingSheet.panel == sheet) leavingSheet.panel = null }) {
             when (sheet) {
             "폴더 전환" -> WorkspaceSheet("폴더 전환", onDismissRequest = { controller.panel(null) }) {
-                Column(Modifier.fillMaxWidth().padding(16.dp).verticalScroll(rememberScrollState())) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     states.forEachIndexed { index, folder ->
                         val location = folder.location
                         val dismissSheet = LocalSheetDismiss.current
-                        Surface(onClick = { controller.activate(index); dismissSheet { controller.panel(null) } }, shape = RoundedCornerShape(8.dp), color = if (workspace.active == index) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, if (workspace.active == index) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant), modifier = Modifier.fillMaxWidth().padding(top = 12.dp).testTag("workspace-location-$index")) {
-                            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) { Text(location?.path?.substringAfterLast('/')?.ifEmpty { models[index].sourceName(location.sourceId) } ?: "저장소 선택", style = MaterialTheme.typography.titleMedium); location?.let { Text("${models[index].sourceName(it.sourceId)} / ${it.path}", style = MaterialTheme.typography.bodySmall) } }
-                                if (index == workspace.active) Icon(Symbols.Check, "현재 폴더")
+                        val isCurrent = workspace.active == index
+                        Surface(onClick = { controller.activate(index); dismissSheet { controller.panel(null) } }, shape = MaterialTheme.shapes.large,
+                            color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(1.dp, if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth().testTag("workspace-location-$index")) {
+                            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(location?.path?.substringAfterLast('/')?.ifEmpty { models[index].sourceName(location.sourceId) } ?: "저장소 선택",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface)
+                                    location?.let { Text("${models[index].sourceName(it.sourceId)} / ${it.path}", style = MaterialTheme.typography.bodySmall,
+                                        color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = .85f) else MaterialTheme.colorScheme.onSurfaceVariant) }
+                                }
+                                if (isCurrent) Icon(Symbols.Check, "현재 폴더", tint = MaterialTheme.colorScheme.onPrimaryContainer)
                             }
                         }
                     }
-                    Row(Modifier.fillMaxWidth().padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) { Text("나란히 보기"); Text(if (canSplit) "두 폴더를 같은 크기로 표시합니다" else "가로 화면 · 720dp 이상에서 사용", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        Switch(workspace.split, { controller.split(it) }, enabled = canSplit, modifier = Modifier.semantics { contentDescription = "나란히 보기" })
+                    GroupCard {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                            .then(if (canSplit) Modifier.clickable(role = Role.Switch) { controller.split(!workspace.split) } else Modifier)
+                            .semantics { contentDescription = "나란히 보기" }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("나란히 보기", style = MaterialTheme.typography.bodyLarge)
+                                Text(if (canSplit) "두 폴더를 같은 크기로 표시합니다" else "가로 화면 · 720dp 이상에서 사용", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(workspace.split, if (canSplit) ({ controller.split(it) }) else null, enabled = canSplit)
+                        }
                     }
                 }
             }
@@ -273,53 +301,67 @@ fun WorkspaceScreen(first: ExplorerViewModel, second: ExplorerViewModel, hasPerm
             }
             }
         } }
-        when (workspace.panel) {
-            "백업 위치" -> state.location?.let { folder -> DestinationPicker(active, null, { controller.panel(null) }) { destination -> active.addBackup(folder, destination); controller.panel(null) } }
-            "목적지 선택" -> workspace.pending?.let { pending -> DestinationPicker(models[pending.owner], pending.destination, { controller.panel("목적지") }, controller::destination) }
-            "작업", "휴지통", "설정" -> FullPanel(workspace.panel!!, { controller.panel(null) }) { when (workspace.panel) { "작업" -> TasksPanel(active); "휴지통" -> TrashPanel(active); else -> SettingsPanel(active) } }
-            "최근 파일" -> FullPanel("최근 파일", { controller.panel(null) }) { RecentFilesPanel(active) { controller.panel(null) } }
-            "저장공간 분석" -> FullPanel("저장공간 분석", { active.closeAnalysis(); controller.panel(null) }) { StorageAnalysisPanel(active) { controller.panel(null) } }
-        }
+        workspace.panel?.let { currentPanel -> key(currentPanel) {
+            when (currentPanel) {
+                "백업 위치" -> state.location?.let { folder -> DestinationPicker(active, null, { controller.panel(null) }, remoteOnly = true, snackbars = snackbars) { destination -> active.addBackup(folder, destination); controller.panel(null) } }
+                "목적지 선택" -> workspace.pending?.let { pending -> DestinationPicker(models[pending.owner], pending.destination, { controller.panel("목적지") }, snackbars = snackbars, choose = controller::destination) }
+                "작업", "휴지통", "설정" -> FullPanel(currentPanel, { controller.panel(null) }, snackbars) { when (currentPanel) { "작업" -> TasksPanel(active); "휴지통" -> TrashPanel(active); else -> SettingsPanel(active) } }
+                "최근 파일" -> FullPanel("최근 파일", { controller.panel(null) }, snackbars) {
+                    val dismissPanel = LocalPanelDismiss.current
+                    RecentFilesPanel(active, onSettings = onSettings) { after -> dismissPanel { controller.panel(null); after() } }
+                }
+                "저장공간 분석" -> FullPanel("저장공간 분석", { active.closeAnalysis(); controller.panel(null) }, snackbars) {
+                    val dismissPanel = LocalPanelDismiss.current
+                    StorageAnalysisPanel(active) { after -> dismissPanel { active.closeAnalysis(); controller.panel(null); after() } }
+                }
+            }
+        } }
         }
     }
 }
 
 /** Shown while another app waits for Gotgan to pick a file: what to do, a send button for multi-select, and cancel. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PickerBar(request: PickRequest, model: ExplorerViewModel, state: ExplorerState) {
-    val chosen = model.selection().filter { !it.isDirectory }
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).glass(LocalGlass.current, behind = Modifier.backdropBlur()).padding(start = 18.dp, end = 6.dp).testTag("picker-bar"),
-        verticalAlignment = Alignment.CenterVertically) {
+    val chosen = remember(state.selected, state.entries, state.searchResults) { model.selection().filter { !it.isDirectory } }
+    FlowRow(Modifier.fillMaxWidth().heightIn(min = 56.dp).glass(LocalGlass.current, MaterialTheme.shapes.large, behind = Modifier.backdropBlur()).padding(horizontal = 16.dp, vertical = 6.dp).testTag("picker-bar"),
+        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.Center, itemVerticalAlignment = Alignment.CenterVertically) {
         Text(if (request.multiple) "보낼 ${request.label}을 누르거나 길게 눌러 여러 개 선택하세요" else "보낼 ${request.label}을 눌러 주세요",
-            Modifier.weight(1f).padding(vertical = 8.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-        if (request.multiple && state.selected.isNotEmpty()) TextButton(shape = MaterialTheme.shapes.small, onClick = { model.pick(chosen, request) }, enabled = chosen.isNotEmpty(),
-            modifier = Modifier.testTag("picker-send")) { Text("${chosen.size}개 보내기") }
-        TextButton(shape = MaterialTheme.shapes.small, onClick = request.cancel, modifier = Modifier.testTag("picker-cancel")) { Text("취소") }
+            Modifier.weight(1f, fill = true).padding(vertical = 4.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (request.multiple && state.selected.isNotEmpty()) TextButton(shapes = capsuleButtonShapes(), onClick = { model.pick(chosen, request) }, enabled = chosen.isNotEmpty(),
+                modifier = Modifier.testTag("picker-send")) { Text("${chosen.size}개 보내기") }
+            TextButton(shapes = capsuleButtonShapes(), onClick = request.cancel, modifier = Modifier.testTag("picker-cancel")) { Text("취소") }
+        }
     }
 }
 
 /** How far a full panel has come in, 0..1, so the screen beneath can step back while it does. */
 internal val LocalPanelDepth = staticCompositionLocalOf<MutableFloatState?> { null }
 
+/** Closes the enclosing [FullPanel] with its slide-out exit animation, then runs the action. */
+internal val LocalPanelDismiss = staticCompositionLocalOf<(() -> Unit) -> Unit> { { action -> action() } }
+
 /** One level deeper in the app: the panel slides in from the end edge and the screen beneath steps back.
  * A predictive back swipe shrinks and rounds the panel before it leaves the way it came. */
 @Composable
-internal fun FullPanel(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun FullPanel(title: String, close: () -> Unit, snackbars: SnackbarHostState? = null, content: @Composable ColumnScope.() -> Unit) {
     val enter = remember { Animatable(0f) }
     var back by remember { mutableFloatStateOf(0f) }
     var closing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val closeRequest by rememberUpdatedState(close)
     val depth = LocalPanelDepth.current
-    fun dismiss() {
+    fun dismiss(after: () -> Unit = { closeRequest() }) {
         if (closing) return
         closing = true
-        scope.launch { enter.animateTo(0f, MaterialMotion.viewerExit()); closeRequest() }
+        scope.launch { enter.animateTo(0f, MaterialMotion.viewerExit()); after() }
     }
     LaunchedEffect(Unit) { enter.animateTo(1f, MaterialMotion.viewerEnter()) }
     LaunchedEffect(depth) { snapshotFlow { enter.value * (1f - .3f * back) }.collect { depth?.floatValue = it } }
     DisposableEffect(depth) { onDispose { depth?.floatValue = 0f } }
-    Dialog(onDismissRequest = ::dismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+    Dialog(onDismissRequest = { dismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         // Edge to edge without the dialog dim, so the status bar shows the panel's own background.
         val view = androidx.compose.ui.platform.LocalView.current
         val light = !LocalThemeExtras.current.dark
@@ -336,7 +378,7 @@ internal fun FullPanel(title: String, close: () -> Unit, content: @Composable Co
                 events.collect { back = it.progress.coerceIn(0f, 1f) }
                 dismiss()
             } catch (cancelled: CancellationException) {
-                scope.launch { animate(back, 0f, animationSpec = MaterialMotion.surface()) { value, _ -> back = value } }
+                scope.launch { animate(back, 0f, animationSpec = MaterialMotion.spatialSlow()) { value, _ -> back = value } }
                 throw cancelled
             }
         }
@@ -348,13 +390,24 @@ internal fun FullPanel(title: String, close: () -> Unit, content: @Composable Co
             transformOrigin = TransformOrigin(if (rtl) 0f else 1f, .5f)
             shape = RoundedCornerShape(corner * back); clip = back > 0f
             shadowElevation = if (enter.value < 1f || back > 0f) 12f else 0f
-        }, color = MaterialTheme.colorScheme.background) { Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 16.dp)) {
-            Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(title, Modifier.weight(1f).padding(start = 4.dp), style = MaterialTheme.typography.headlineLarge)
-                GlassIconButton(Symbols.Close, "닫기", ::dismiss, size = 44.dp, iconSize = 20.dp)
+        }, color = MaterialTheme.colorScheme.background) {
+            Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+                CompositionLocalProvider(LocalPanelDismiss provides { action -> dismiss(action) }) {
+                    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+                        Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(title, Modifier.weight(1f).padding(start = 4.dp).semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
+                            GlassIconButton(Symbols.Close, "닫기", { dismiss() }, size = 48.dp, iconSize = 20.dp)
+                        }
+                        content()
+                    }
+                }
+                if (snackbars != null) {
+                    SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter).padding(16.dp).testTag("panel-toast")) { data ->
+                        Snackbar(data, shape = MaterialTheme.shapes.medium)
+                    }
+                }
             }
-            content()
-        } }
+        }
     }
 }
 
@@ -370,26 +423,32 @@ private fun DestinationPanel(pending: PendingTransfer, model: ExplorerViewModel,
             Text(pending.destination?.let { "${model.sourceName(it.sourceId)} / ${it.path}" } ?: "저장소를 선택해 주세요")
             val leaveSheet = LocalSheetDismiss.current
             // After folding the sheet away and browsing, the folder on screen is one tap away as the destination.
-            if (here != null) Button(shape = MaterialTheme.shapes.small, onClick = { useHere(here) }, enabled = !pending.submitting, modifier = Modifier.fillMaxWidth().testTag("destination-here")) {
-                Text("지금 보는 폴더로: ${here.path.substringAfterLast('/').ifEmpty { model.sourceName(here.sourceId) }}", maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { leaveSheet(choose) }, enabled = !pending.submitting) { Text("목적지 변경") }
+            if (here != null) PillButton("지금 보는 폴더로: ${here.path.substringAfterLast('/').ifEmpty { model.sourceName(here.sourceId) }}",
+                { useHere(here) }, Modifier.fillMaxWidth().testTag("destination-here"), enabled = !pending.submitting, primary = true)
+            PillButton("목적지 변경", { leaveSheet(choose) }, enabled = !pending.submitting)
             if (pending.archiveEntries != null) Text("새 폴더: ${pending.outputFolder}\n기존 파일은 덮어쓰지 않습니다.")
             else Text("같은 이름이 있을 때", style = MaterialTheme.typography.titleMedium)
-            if (pending.archiveEntries == null) listOf(ConflictPolicy.SKIP to "건너뛰기 (기본)", ConflictPolicy.RENAME to "새 이름으로 보관", ConflictPolicy.REPLACE to "파일 교체 · 기존 파일은 휴지통 보관", ConflictPolicy.MERGE to "폴더 병합 · 같은 파일은 건너뛰기").forEach { (value, label) ->
-                ChoiceRow(label, policy == value, { setPolicy(value) }, enabled = !pending.submitting)
+            if (pending.archiveEntries == null) GroupCard {
+                listOf(ConflictPolicy.SKIP to "건너뛰기 (기본)", ConflictPolicy.RENAME to "새 이름으로 보관", ConflictPolicy.REPLACE to "파일 교체 · 기존 파일은 휴지통 보관", ConflictPolicy.MERGE to "폴더 병합 · 같은 파일은 건너뛰기").forEachIndexed { index, (value, label) ->
+                    if (index > 0) GroupDivider()
+                    ChoiceRow(label, policy == value, { setPolicy(value) }, enabled = !pending.submitting)
+                }
             }
             error?.let { ErrorPanel(it) }
             if (!writable && pending.destination != null) Text("이 위치에는 쓸 수 없습니다. 다른 목적지를 선택해 주세요.", style = MaterialTheme.typography.bodySmall)
-            Button(shape = MaterialTheme.shapes.small, onClick = { execute(policy) }, enabled = writable && !pending.submitting, modifier = Modifier.fillMaxWidth()) { Text(if (pending.submitting) "작업 기록 중…" else if (pending.archiveEntries != null) "여기에 압축 해제" else if (pending.received) "여기에 저장" else if (pending.move) "여기로 이동" else "여기에 복사") }
+            PillButton(if (pending.submitting) "작업 기록 중…" else if (pending.archiveEntries != null) "여기에 압축 해제" else if (pending.received) "여기에 저장" else if (pending.move) "여기로 이동" else "여기에 복사",
+                { execute(policy) }, Modifier.fillMaxWidth(), enabled = writable && !pending.submitting, primary = true)
             val dismissSheet = LocalSheetDismiss.current
-            Row { TextButton(shape = MaterialTheme.shapes.small, onClick = { dismissSheet(collapse) }) { Text("접기") }; TextButton(shape = MaterialTheme.shapes.small, onClick = { dismissSheet(cancel) }, enabled = !pending.submitting) { Text("준비 취소") } }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(shapes = capsuleButtonShapes(), onClick = { dismissSheet(collapse) }) { Text("접기") }
+                TextButton(shapes = capsuleButtonShapes(), onClick = { dismissSheet(cancel) }, enabled = !pending.submitting) { Text("준비 취소") }
+            }
         }
     }
 }
 
 @Composable
-private fun DestinationPicker(model: ExplorerViewModel, initial: StorageLocation?, close: () -> Unit, choose: (StorageLocation) -> Unit) {
+private fun DestinationPicker(model: ExplorerViewModel, initial: StorageLocation?, close: () -> Unit, remoteOnly: Boolean = false, snackbars: SnackbarHostState? = null, choose: (StorageLocation) -> Unit) {
     var encoded by rememberSaveable { mutableStateOf(initial?.encode()) }
     val location = remember(encoded) { encoded?.let(::decodeLocation) }
     var entries by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
@@ -405,27 +464,31 @@ private fun DestinationPicker(model: ExplorerViewModel, initial: StorageLocation
             catch (e: CancellationException) { throw e } catch (e: Exception) { error = readableError(e) } finally { loading = false }
         }
     } }
-    FullPanel("목적지 선택", close) {
+    FullPanel(if (remoteOnly) "백업 서버 폴더 선택" else "목적지 선택", close, snackbars) {
         BackHandler(location != null) { encoded = location?.parent()?.encode() }
-        Row(verticalAlignment = Alignment.CenterVertically) { if (location != null) ToolIcon(Symbols.ArrowBackIosNew, "상위 폴더", { encoded = location.parent()?.encode() }); Text(location?.let { "${model.sourceName(it.sourceId)} / ${it.path}" } ?: "저장소", Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis) }
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        error?.let { ErrorPanel(it); TextButton(shape = MaterialTheme.shapes.small, onClick = { refresh++ }) { Text("다시 시도") } }
+        Row(verticalAlignment = Alignment.CenterVertically) { if (location != null) ToolIcon(Symbols.ArrowBackIosNew, "상위 폴더", { encoded = location.parent()?.encode() }); Text(location?.let { "${model.sourceName(it.sourceId)} / ${it.path}" } ?: if (remoteOnly) "서버 저장소" else "저장소", Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), strokeCap = androidx.compose.ui.graphics.StrokeCap.Round)
+        error?.let { ErrorPanel(it); TextButton(shapes = capsuleButtonShapes(), onClick = { refresh++ }) { Text("다시 시도") } }
         BoxWithConstraints(Modifier.weight(1f)) {
             val width = maxWidth.value
             val columns = if (settings.grid) gridColumns(width, LocalDensity.current.fontScale, settings.density) else 1
             val volumes by model.volumes.collectAsStateWithLifecycle()
-            val places = remember(location, entries, state.profiles, settings.showHidden, volumes) {
-                if (location == null) listOf(PlaceItem(LOCAL_SOURCE, "휴대폰 저장소", "", StorageLocation(LOCAL_SOURCE))) + volumes.map(::volumePlace) + state.profiles.map { PlaceItem(it.id, it.name, it.protocol.label, StorageLocation(it.id)) }
-                else entries.filter { settings.showHidden || !it.name.startsWith('.') }.map { PlaceItem(it.id, it.name, "", it.location) }
+            val places = remember(location, entries, state.profiles, settings.showHidden, volumes, remoteOnly) {
+                if (location == null) {
+                    val locals = if (remoteOnly) emptyList() else listOf(PlaceItem(LOCAL_SOURCE, "휴대폰 저장소", "", StorageLocation(LOCAL_SOURCE))) + volumes.map(::volumePlace)
+                    locals + state.profiles.map { PlaceItem(it.id, it.name, it.protocol.label, StorageLocation(it.id)) }
+                } else entries.filter { settings.showHidden || !it.name.startsWith('.') }.map { PlaceItem(it.id, it.name, "", it.location) }
             }
-            Column {
+            if (location == null && remoteOnly && places.isEmpty()) {
+                StateMessage(StateKind.NETWORK, "자동 백업을 설정하려면 먼저 저장소 화면에서 WebDAV·SMB·SFTP 서버 연결을 추가해 주세요.")
+            } else Column {
                 ViewControls(model, width)
                 LazyVerticalGrid(GridCells.Fixed(columns), Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp), verticalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp)) {
-                    items(places, key = { it.id }) { place -> PlaceCell(place, settings.grid, { encoded = place.location!!.encode() }, {}, listDensity = settings.listDensity) }
+                    items(places, key = { it.id }, contentType = { "place" }) { place -> PlaceCell(place, settings.grid, { encoded = place.location!!.encode() }, {}, listDensity = settings.listDensity) }
                 }
             }
         }
-        Button(shape = MaterialTheme.shapes.small, onClick = { location?.let(choose) }, enabled = location != null && writable && !loading && error == null, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) { Text("이 폴더 선택") }
+        PillButton("이 폴더 선택", { location?.let(choose) }, Modifier.fillMaxWidth().padding(vertical = 12.dp), enabled = location != null && writable && !loading && error == null, primary = true)
     }
 }
 

@@ -40,9 +40,18 @@ jobs:
         shard: [0, 1]
         shards: [2]
     steps:
-      # The emulator image, AVD and Gradle cache do not fit next to the runner's preinstalled toolchains.
+      # On 2026-11-03 one runner (run 41741424897, AWS) ran out of disk installing the ATD system
+      # image next to the preinstalled toolchains. Deleting them takes 15-35 s, and current runners
+      # have a 145 GB root disk with far more free, so delete them only when less than 40 GB is free
+      # (or the free space can't be read).
       - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift && df -h /
+        run: |
+          df -h /
+          avail=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          if [ "${avail:-0}" -lt 40 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+            df -h /
+          fi
 
       - uses: actions/checkout@v4
 
@@ -54,7 +63,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Android SDK packages
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" > /dev/null
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;37.0.0" > /dev/null
 
       - name: Build app and device tests
         run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace

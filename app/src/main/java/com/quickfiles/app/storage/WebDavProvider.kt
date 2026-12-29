@@ -83,7 +83,7 @@ class WebDavProvider(
                 checkStatus(it, 207)
                 val body = it.body ?: throw StorageException(StorageError.INVALID_RESPONSE, "WebDAV 응답에 내용이 없습니다.")
                 try {
-                    parse(BoundedInputStream(body.byteStream(), 16L * 1024 * 1024), requestUrl, location)
+                    parse(BoundedInputStream(body.byteStream(), PROPFIND_MAX_BYTES), requestUrl, location)
                 } catch (e: StorageException) { throw e }
                 catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
@@ -269,9 +269,10 @@ class WebDavProvider(
         parser.setInput(input, null)
         val entries = linkedMapOf<String, FileEntry>()
         val text = StringBuilder()
+        val dateParser = WebDavDateParser()
         var href: String? = null
-        var directStatus: String? = null
-        var propStatus = ""
+        var directStatus: Int? = null
+        var propStatus = 0
         var inPropstat = false
         var properties = mutableMapOf<String, String>()
         val successful = mutableMapOf<String, String>()
@@ -293,7 +294,7 @@ class WebDavProvider(
                             responseDepth = parser.depth
                             href = null; directStatus = null; successful.clear(); inPropstat = false
                         }
-                        "propstat" -> { inPropstat = true; propStatus = ""; properties = mutableMapOf() }
+                        "propstat" -> { inPropstat = true; propStatus = 0; properties.clear() }
                         "collection" -> if (inPropstat) properties["collection"] = "true"
                     }
                 }
@@ -305,30 +306,33 @@ class WebDavProvider(
                     when (parser.name) {
                         "multistatus" -> if (parser.depth == 1) rootClosed = true
                         "href" -> if (parser.depth == responseDepth + 1) href = text.toString()
-                        "status" -> if (inPropstat) propStatus = text.toString() else directStatus = text.toString()
-                        "getcontentlength", "getlastmodified", "getetag" -> if (inPropstat) properties[parser.name] = text.toString()
+                        "status" -> {
+                            val code = statusCode(text)
+                            if (inPropstat) propStatus = code else directStatus = code
+                        }
+                        "getcontentlength" -> if (inPropstat) properties["getcontentlength"] = text.toString()
+                        "getlastmodified" -> if (inPropstat) properties["getlastmodified"] = text.toString()
+                        "getetag" -> if (inPropstat) properties["getetag"] = text.toString()
                         "resourcetype" -> if (inPropstat) properties.putIfAbsent("collection", "false")
                         "propstat" -> {
-                            if (statusCode(propStatus) in 200..299) successful.putAll(properties)
+                            if (propStatus in 200..299) successful.putAll(properties)
                             inPropstat = false
                         }
                         "response" -> {
                             val responseLocation = href?.let { locationFromHref(it, requestUrl) }
-                            if (responseLocation == requested) when (statusCode(directStatus.orEmpty())) {
+                            if (responseLocation == requested) when (directStatus ?: 0) {
                                 401 -> throw StorageException(StorageError.AUTH, "인증에 실패했습니다. 계정을 확인해 주세요.")
                                 403 -> throw StorageException(StorageError.ACCESS, "이 폴더를 읽을 권한이 없습니다.")
                                 404 -> throw StorageException(StorageError.NOT_FOUND, "폴더 또는 파일을 찾을 수 없습니다.")
                             }
-                            if ((directStatus == null || statusCode(directStatus.orEmpty()) in 200..299) && successful.isNotEmpty()) {
+                            if ((directStatus == null || directStatus in 200..299) && successful.isNotEmpty()) {
                                 val location = responseLocation
                                 if (location != null) {
                                     entries[location.key] = FileEntry(
                                         location, location.path.substringAfterLast('/').ifEmpty { "WebDAV" },
                                         successful["collection"] == "true",
                                         successful["getcontentlength"]?.toLongOrNull()?.takeIf { it >= 0 },
-                                        successful["getlastmodified"]?.let { runCatching {
-                                            SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).parse(it)?.time
-                                        }.getOrNull() }, successful["getetag"],
+                                        successful["getlastmodified"]?.let { dateParser.parse(it) }, successful["getetag"],
                                     )
                                 }
                             } else if (responseLocation != null && responseLocation != requested && responseLocation.parent() == requested) {
@@ -350,11 +354,20 @@ class WebDavProvider(
         val resolved = requestUrl.resolve(href) ?: return null
         if (resolved.scheme != base.scheme || resolved.host != base.host || resolved.port != base.port ||
             resolved.username.isNotEmpty() || resolved.password.isNotEmpty() || resolved.query != null || resolved.fragment != null) return null
-        val segments = resolved.pathSegments.dropLastWhile { it.isEmpty() }
-        if (segments.take(rootSegments.size) != rootSegments) return null
-        val relative = segments.drop(rootSegments.size)
-        if (relative.any { it.isEmpty() || it == "." || it == ".." || '/' in it || '\\' in it || '\u0000' in it }) return null
-        return StorageLocation(sourceId, relative.joinToString("/"))
+        val segments = resolved.pathSegments
+        var end = segments.size
+        while (end > 0 && segments[end - 1].isEmpty()) end--
+        if (end < rootSegments.size) return null
+        for (i in rootSegments.indices) if (segments[i] != rootSegments[i]) return null
+        if (end == rootSegments.size) return StorageLocation(sourceId, "")
+        val path = StringBuilder()
+        for (i in rootSegments.size until end) {
+            val segment = segments[i]
+            if (segment.isEmpty() || segment == "." || segment == ".." || '/' in segment || '\\' in segment || '\u0000' in segment) return null
+            if (i > rootSegments.size) path.append('/')
+            path.append(segment)
+        }
+        return StorageLocation(sourceId, path.toString())
     }
 
     companion object {
@@ -373,10 +386,38 @@ class WebDavProvider(
             }
             return if (parsed.encodedPath.endsWith('/')) parsed else parsed.newBuilder().addPathSegment("").build()
         }
-        private fun statusCode(value: String) = value.trim().split(Regex("\\s+")).getOrNull(1)?.toIntOrNull() ?: 0
+        private fun statusCode(value: CharSequence) = parseStatus(value)
+        internal fun parseStatus(value: CharSequence): Int {
+            val length = value.length
+            var i = 0
+            while (i < length && value[i].isWhitespace()) i++
+            while (i < length && !value[i].isWhitespace()) i++
+            while (i < length && value[i].isWhitespace()) i++
+            if (i >= length) return 0
+            val start = i
+            while (i < length && !value[i].isWhitespace()) i++
+            var j = start
+            var negative = false
+            if (value[j] == '+' || value[j] == '-') {
+                negative = value[j] == '-'
+                j++
+            }
+            if (j >= i) return 0
+            var result = 0L
+            while (j < i) {
+                val c = value[j]
+                if (c < '0' || c > '9') return 0
+                result = result * 10 + (c - '0')
+                if (result > Int.MAX_VALUE + 1L) return 0
+                j++
+            }
+            if (negative) result = -result
+            return if (result in Int.MIN_VALUE..Int.MAX_VALUE) result.toInt() else 0
+        }
         private fun mapNetworkError(e: IOException): StorageException = if (e is SSLException) {
             StorageException(StorageError.TLS, "인증서를 확인할 수 없습니다. 서버의 인증서 신뢰, 접속 주소 일치 여부와 유효기간을 확인해 주세요. 보안 검사를 건너뛰지 않습니다.", e)
         } else StorageException(StorageError.NETWORK, "서버에 연결하지 못했습니다. 주소와 네트워크를 확인한 뒤 다시 시도해 주세요.", e)
+        internal const val PROPFIND_MAX_BYTES = 64L * 1024 * 1024
         private const val propfind = """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getetag/></d:prop></d:propfind>"""
     }
 }
@@ -396,5 +437,104 @@ internal class BoundedInputStream(input: InputStream, private val maximum: Long)
     private fun record(amount: Int) {
         count += amount
         if (count > maximum) throw StorageException(StorageError.TOO_LARGE, "응답이 미리보기 용량 제한을 초과했습니다.")
+    }
+}
+
+/**
+ * Parses WebDAV `getlastmodified` dates. Standard RFC 1123 GMT dates take a zero-allocation integer
+ * fast path; anything else falls back to one lazily created [SimpleDateFormat] local to this parser
+ * instance (each PROPFIND response creates its own, so it is never shared between threads).
+ */
+internal class WebDavDateParser {
+    private var fallback: SimpleDateFormat? = null
+
+    fun parse(value: String): Long? {
+        val fast = parseRfc1123(value)
+        if (fast != null) return fast
+        val format = fallback ?: SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).also { fallback = it }
+        return try {
+            format.parse(value)?.time
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseRfc1123(value: String): Long? {
+        // Canonical form: "Mon, 28 Dec 2026 12:34:56 GMT" (29 chars).
+        if (value.length != 29) return null
+        if (value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' ||
+            value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' ||
+            value[26] != 'G' || value[27] != 'M' || value[28] != 'T') return null
+        val weekday = weekdayIndex(value[0], value[1], value[2])
+        if (weekday < 0) return null
+        val month = monthIndex(value[8], value[9], value[10])
+        if (month == 0) return null
+        val d1 = digit(value, 5); val d2 = digit(value, 6)
+        val y1 = digit(value, 12); val y2 = digit(value, 13); val y3 = digit(value, 14); val y4 = digit(value, 15)
+        val h1 = digit(value, 17); val h2 = digit(value, 18)
+        val m1 = digit(value, 20); val m2 = digit(value, 21)
+        val s1 = digit(value, 23); val s2 = digit(value, 24)
+        if (d1 < 0 || d2 < 0 || y1 < 0 || y2 < 0 || y3 < 0 || y4 < 0 ||
+            h1 < 0 || h2 < 0 || m1 < 0 || m2 < 0 || s1 < 0 || s2 < 0) return null
+        val day = d1 * 10 + d2
+        val year = y1 * 1000 + y2 * 100 + y3 * 10 + y4
+        val hour = h1 * 10 + h2
+        val minute = m1 * 10 + m2
+        val second = s1 * 10 + s2
+        if (year !in 1583..9999 || day < 1 || day > daysInMonth(year, month) ||
+            hour > 23 || minute > 59 || second > 59) return null
+        val days = daysFromCivil(year, month, day)
+        if (Math.floorMod(days + 4L, 7L).toInt() != weekday) return null
+        return (days * 86_400L + hour * 3_600L + minute * 60L + second) * 1000L
+    }
+
+    private fun digit(value: String, index: Int): Int {
+        val c = value[index]
+        return if (c in '0'..'9') c - '0' else -1
+    }
+
+    private fun weekdayIndex(a: Char, b: Char, c: Char): Int = when {
+        a == 'S' && b == 'u' && c == 'n' -> 0
+        a == 'M' && b == 'o' && c == 'n' -> 1
+        a == 'T' && b == 'u' && c == 'e' -> 2
+        a == 'W' && b == 'e' && c == 'd' -> 3
+        a == 'T' && b == 'h' && c == 'u' -> 4
+        a == 'F' && b == 'r' && c == 'i' -> 5
+        a == 'S' && b == 'a' && c == 't' -> 6
+        else -> -1
+    }
+
+    private fun monthIndex(a: Char, b: Char, c: Char): Int = when (a) {
+        'J' -> when {
+            b == 'a' && c == 'n' -> 1
+            b == 'u' && c == 'n' -> 6
+            b == 'u' && c == 'l' -> 7
+            else -> 0
+        }
+        'F' -> if (b == 'e' && c == 'b') 2 else 0
+        'M' -> if (b == 'a' && c == 'r') 3 else if (b == 'a' && c == 'y') 5 else 0
+        'A' -> if (b == 'p' && c == 'r') 4 else if (b == 'u' && c == 'g') 8 else 0
+        'S' -> if (b == 'e' && c == 'p') 9 else 0
+        'O' -> if (b == 'c' && c == 't') 10 else 0
+        'N' -> if (b == 'o' && c == 'v') 11 else 0
+        'D' -> if (b == 'e' && c == 'c') 12 else 0
+        else -> 0
+    }
+
+    private fun daysInMonth(year: Int, month: Int): Int = when (month) {
+        1, 3, 5, 7, 8, 10, 12 -> 31
+        4, 6, 9, 11 -> 30
+        2 -> if (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) 29 else 28
+        else -> 0
+    }
+
+    private fun daysFromCivil(year: Int, month: Int, day: Int): Long {
+        var y = year
+        if (month <= 2) y -= 1
+        val era = y / 400
+        val yoe = y - era * 400
+        val doy = (153 * (month + (if (month > 2) -3 else 9)) + 2) / 5 + day - 1
+        val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097L + doe - 719_468L
     }
 }

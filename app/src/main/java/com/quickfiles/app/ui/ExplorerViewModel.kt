@@ -35,6 +35,7 @@ data class PreviewState(
     val entry: FileEntry, val loading: Boolean = true, val read: Long = 0, val total: Long? = null,
     val bitmap: Bitmap? = null, val text: TextPreview? = null, val error: String? = null,
     val cp949: Boolean = false, val decodedText: String = "", val previous: FileEntry? = null, val next: FileEntry? = null,
+    val gallery: List<FileEntry> = emptyList(),
     val asset: File? = null, val document: TextDocument? = null, val pdf: PdfDocument? = null, val archive: ArchiveDocument? = null,
     val draft: String? = null, val unsupported: Boolean = false,
     val archiveSelected: Set<String> = emptySet(), val archiveCurrent: String? = null,
@@ -116,7 +117,11 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     private val cache = PreviewCache(File(application.cacheDir, "previews"))
     private val mutableState = MutableStateFlow(ExplorerState())
     val state = mutableState.asStateFlow()
+    private var selectionResolver: SelectionResolver? = null
     private val folders = LinkedHashMap<String, FolderSnapshot>()
+    /** Cached image positions for the open viewer's gallery; rebuilt only when the list changes. */
+    private val entryGallery = ImageGalleryIndex.Cache()
+    internal fun imageGallery(source: List<FileEntry>): ImageGalleryIndex = entryGallery.of(source)
     private var browsing: Job? = null
     private var viewing: Job? = null
     private var editing: Job? = null
@@ -130,14 +135,22 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     // observed ExplorerState until scrolling settles or the browser changes context.
     private var pendingViewport: ViewportAnchor? = null
     private var imageLease: ContentCache.Lease? = null
+    private var textSession: TextDocument.Session? = null
     private val sharing = mutableListOf<ContentCache.Lease>()
     private val handoffs = mutableListOf<ContentCache.Lease>()
     private var handing: Job? = null
     private var handoffGeneration = 0
     private val textHistory = mutableListOf<Long>()
-    private class Relist(val location: StorageLocation, val quiet: Boolean, val ifChanged: Boolean = false)
+    /** [fromChange]: asked for by a finished file operation, so paced by [changePacer]; other relists go at once. */
+    private class Relist(val location: StorageLocation, val quiet: Boolean, val ifChanged: Boolean = false, val fromChange: Boolean = false)
+    /** A copy announces the folder once per file; re-reading it per file costs O(N²) stats, so these start at most every 750 ms. */
+    private val changePacer = ChangePacer(750)
+    /** The same for removable volumes' free space, re-read on Main at most once a second, the last after the burst. */
+    private val volumePacer = ChangePacer(1_000)
+    private var volumeRefresh: Job? = null
     /** A phone folder's own modified time when its cached listing was read; a folder that still shows it needs no relist. */
     private val folderStamps = HashMap<String, Long>()
+    private val visibleCache = VisibleEntriesCache()
     private suspend fun folderStamp(source: StorageProvider, location: StorageLocation): Long? =
         if (!isLocalSource(location.sourceId)) null
         else try { source.stat(location).modified } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
@@ -164,12 +177,17 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
             // Collect quickly so a burst of changes never fills the engine's buffer; the listing itself is conflated below.
             graph.operations.changed.collect { location ->
                 folders.remove(location.key)
-                if (isVolumeSource(location.sourceId)) graph.repository.volumes.refresh()
-                if (state.value.location == location) relists.trySend(Relist(location, quiet = false))
+                if (isVolumeSource(location.sourceId) && volumeRefresh?.isActive != true)
+                    volumeRefresh = viewModelScope.launch { delay(volumePacer.wait()); graph.repository.volumes.refresh() }
+                if (state.value.location == location) relists.trySend(Relist(location, quiet = false, fromChange = true))
             }
         }
         viewModelScope.launch {
-            for (request in relists) {
+            for (next in relists) {
+                var request = next
+                if (state.value.location != request.location) continue
+                // Whatever arrived while waiting is newer and replaces this request, as the conflated channel would.
+                if (request.fromChange) { val wait = changePacer.wait(); if (wait > 0) { delay(wait); relists.tryReceive().getOrNull()?.let { request = it } } }
                 if (state.value.location != request.location) continue
                 val generation = browseGeneration
                 try {
@@ -267,6 +285,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         rememberFolder()
         searching?.cancel(); searchGeneration++; searchReturn = null
         closePreview()
+        entryGallery.clear()
         textHistory.clear()
         browsing?.cancel()
         val generation = ++browseGeneration
@@ -281,7 +300,11 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
             index = index, offset = offset, direction = direction, anchor = anchor, searchOpen = false, viewportEpoch = it.viewportEpoch + 1, loading = !canUseCache, error = null, selected = emptySet(), query = "", searchResults = null, searching = false, kind = null, date = null, size = null,
             gridOverride = if (it.location == location) it.gridOverride else null, writable = !isLocalSource(location.sourceId) || it.hasPermission) }
         savePosition()
-        if (location.sourceId != VAULT_SOURCE) viewModelScope.launch { graph.dao.save(SavedValue("recent:${location.key}", location.encode())); refreshPlaces() }
+        if (location.sourceId != VAULT_SOURCE) viewModelScope.launch {
+            graph.dao.save(SavedValue("recent:${location.key}", location.encode()))
+            graph.dao.pruneSavedPrefix("recent:%", SavedStatePrefix.RECENT_PLACES_KEEP)
+            refreshPlaces()
+        }
         viewModelScope.launch {
             val remembered = graph.dao.saved(viewKey(location))?.value?.let { it == "grid" }
             if (state.value.location == location) mutableState.update { it.copy(gridOverride = remembered) }
@@ -309,6 +332,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         searching?.cancel(); searchGeneration++; persisting?.cancel(); searchReturn = null
         browsing?.cancel(); browseGeneration++
         closePreview()
+        entryGallery.clear()
         mutableState.update { it.copy(location = null, entries = emptyList(), loading = false, error = null, selected = emptySet(), query = "", searchOpen = false, searchResults = null, kind = null, date = null, size = null, gridOverride = null) }
         saved["source"] = null
         viewModelScope.launch { graph.dao.removeSaved("tab:$tabId") }
@@ -460,6 +484,171 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     /** Set by the Activity while another app is waiting for a picked file. */
     var picker: PickRequest? by mutableStateOf(null)
 
+    /** Returns a direct on-disk file for safe local/USB/offline-kept images without main-thread I/O, or null for remote/vault/link files. */
+    internal fun localImageFile(entry: FileEntry): File? {
+        if (entry.isLink || entry.accessError != null || entry.location.path.isEmpty()) return null
+        val path = entry.location.path
+        val segments = path.split('/')
+        if (segments.any { it.isEmpty() || it == "." || it == ".." }) return null
+        val protected = path == "Android/data" || path.startsWith("Android/data/") || path == "Android/obb" || path.startsWith("Android/obb/")
+        return when (entry.location.sourceId) {
+            LOCAL_SOURCE -> if (!protected && state.value.hasPermission) File(Environment.getExternalStorageDirectory(), path) else null
+            VAULT_SOURCE, INBOX_SOURCE, OFFLINE_SOURCE -> null
+            else -> if (isVolumeSource(entry.location.sourceId)) {
+                if (!protected && state.value.hasPermission) graph.repository.volumes.volume(entry.location.sourceId)?.let { File(it.directory, path) } else null
+            } else {
+                // A kept copy stands in for the listed file only while it is still that version, as in ContentCache.
+                graph.repository.offline.copyOf(entry.location)?.takeIf { it.revision.matches(entry.revision) }?.file
+            }
+        }
+    }
+
+    private var recentJob: Job? = null
+    private var prefetchJob: Job? = null
+    /** Pinned on-disk files for the active image and its prefetched NAS neighbors; released on viewer close. */
+    private val galleryLeases = LinkedHashMap<String, ContentCache.Lease>(12, .75f, true)
+    internal val galleryAssets = MutableStateFlow<Map<String, File>>(emptyMap())
+
+    private fun rememberGalleryLease(entryId: String, lease: ContentCache.Lease, keepIds: Set<String>) {
+        synchronized(galleryLeases) {
+            val existing = galleryLeases[entryId]
+            if (existing != null) {
+                if (existing.file.absolutePath == lease.file.absolutePath) {
+                    lease.close()
+                    return
+                }
+                existing.close()
+            }
+            galleryLeases[entryId] = lease
+            while (galleryLeases.size > 9) {
+                val victim = galleryLeases.keys.firstOrNull { it != entryId && it !in keepIds } ?: break
+                galleryLeases.remove(victim)?.close()
+            }
+            galleryAssets.value = galleryLeases.mapValues { it.value.file }
+        }
+    }
+
+    private fun clearGalleryLeases() {
+        prefetchJob?.cancel(); prefetchJob = null
+        synchronized(galleryLeases) {
+            galleryLeases.values.forEach { runCatching { it.close() } }
+            galleryLeases.clear()
+            galleryAssets.value = emptyMap()
+        }
+    }
+
+    private fun prefetchGalleryNeighbors(gallery: List<FileEntry>, position: Int, sessionToken: String) {
+        prefetchJob?.cancel()
+        if (position !in gallery.indices || gallery.size <= 1) return
+        val keepIds = ((position - 2).coerceAtLeast(0)..(position + 3).coerceAtMost(gallery.lastIndex))
+            .map { gallery[it].id }.toSet()
+        prefetchJob = viewModelScope.launch(Dispatchers.IO) {
+            val offsets = if (graph.unmetered()) listOf(1, -1, 2, -2, 3) else listOf(1, -1)
+            val candidates = offsets.mapNotNull { gallery.getOrNull(position + it) }
+                .filter { it.isImage && it.accessError == null && it.location.sourceId != VAULT_SOURCE && localImageFile(it) == null }
+            if (candidates.isEmpty()) return@launch
+            // First: surface any already-cached disk copies immediately with zero network traffic.
+            val missing = mutableListOf<FileEntry>()
+            for (neighbor in candidates) {
+                ensureActive()
+                if (state.value.preview?.token != sessionToken) return@launch
+                if (neighbor.id in galleryAssets.value) continue
+                val disk = runCatching { graph.cache.cached(neighbor) }.getOrNull()
+                if (disk != null) {
+                    if (state.value.preview?.token == sessionToken) rememberGalleryLease(neighbor.id, disk, keepIds)
+                    else disk.close()
+                } else {
+                    missing += neighbor
+                }
+            }
+            if (missing.isEmpty()) return@launch
+            // Second: fetch up to 2 uncached neighbors concurrently so swiping next/previous is seamless.
+            val gate = kotlinx.coroutines.sync.Semaphore(2)
+            kotlinx.coroutines.coroutineScope {
+                missing.forEach { neighbor ->
+                    launch {
+                        gate.acquire()
+                        try {
+                            ensureActive()
+                            if (state.value.preview?.token != sessionToken) return@launch
+                            if (neighbor.id in galleryAssets.value) return@launch
+                            val source = provider(neighbor.location.sourceId)
+                            val lease = graph.cache.full(source, neighbor, IMAGE_LIMIT, trustEntry = true)
+                            if (state.value.preview?.token == sessionToken) rememberGalleryLease(neighbor.id, lease, keepIds)
+                            else lease.close()
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { /* Prefetch failures are silent; active open reports real errors. */ }
+                        finally { gate.release() }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Switches the active image inside an already-open image viewer session without recreating the viewer or flashing spinners. */
+    internal fun selectGalleryImage(entry: FileEntry) {
+        val current = state.value.preview ?: return
+        // The selected image is loaded again only when its last load failed ("다시 시도").
+        if (!current.entry.isImage || !entry.isImage || (current.entry.id == entry.id && current.error == null)) return
+        val gallery = current.gallery.ifEmpty { listOf(entry) }
+        val position = imageGallery(gallery).indexOf(entry.id)
+        val sessionToken = current.token
+        val keepIds = ((position - 2).coerceAtLeast(0)..(position + 3).coerceAtMost(gallery.lastIndex))
+            .mapNotNull { gallery.getOrNull(it)?.id }.toSet() + entry.id
+        val readyFile = localImageFile(entry) ?: galleryAssets.value[entry.id]
+        lastViewedImageId = entry.id
+        viewing?.cancel()
+        val generation = ++viewGeneration
+        mutableState.update {
+            it.copy(preview = current.copy(
+                entry = entry,
+                previous = if (position > 0) gallery[position - 1] else null,
+                next = if (position >= 0 && position + 1 < gallery.size) gallery[position + 1] else null,
+                loading = readyFile == null,
+                read = 0, total = null, error = null,
+                asset = readyFile, bitmap = null,
+            ))
+        }
+        recentJob?.cancel()
+        recentJob = viewModelScope.launch {
+            delay(500)
+            runCatching { com.quickfiles.app.data.RecentFiles.record(graph.dao, entry) }
+        }
+        if (readyFile != null) {
+            prefetchGalleryNeighbors(gallery, position, sessionToken)
+            return
+        }
+        viewing = viewModelScope.launch {
+            try {
+                val source = provider(entry.location.sourceId)
+                var lastProgress = 0L
+                val progress: (Long, Long?) -> Unit = { bytes, total ->
+                    val now = System.nanoTime()
+                    if (now - lastProgress >= 100_000_000 || bytes == total) {
+                        lastProgress = now
+                        if (generation == viewGeneration) mutableState.update { it.copy(preview = it.preview?.copy(read = bytes, total = total)) }
+                    }
+                }
+                val lease = graph.cache.full(source, entry, if (isLocalSource(entry.location.sourceId)) Long.MAX_VALUE else IMAGE_LIMIT, trustEntry = true, progress = progress)
+                if (state.value.preview?.token != sessionToken) { lease.close(); return@launch }
+                rememberGalleryLease(entry.id, lease, keepIds)
+                if (generation == viewGeneration) {
+                    mutableState.update { it.copy(preview = it.preview?.copy(loading = false, asset = lease.file)) }
+                    prefetchGalleryNeighbors(gallery, position, sessionToken)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                DiagnosticLog.record("PREVIEW", "read", e)
+                if (generation == viewGeneration) mutableState.update { it.copy(preview = it.preview?.copy(loading = false, error = readableError(e))) }
+            }
+        }
+    }
+
+    /** Shares a single non-directory file (used directly by viewers). */
+    fun shareEntry(entry: FileEntry) {
+        if (!entry.isDirectory) shareEntries(listOf(entry))
+    }
+
     fun open(entry: FileEntry) {
         flushViewport()
         if (entry.accessError != null) { notice(entry.accessError); return }
@@ -470,22 +659,43 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
             viewModelScope.launch {
                 try {
                     // A file from elsewhere (e.g. another app) must not start this folder's playlist instead.
-                    graph.playback.play(entry, state.value.entries.takeIf { list -> list.any { it.id == entry.id } } ?: listOf(entry))
+                    val visible = visibleEntries()
+                    graph.playback.play(entry, visible.takeIf { list -> list.any { it.id == entry.id } } ?: listOf(entry))
                     com.quickfiles.app.playback.openPlayer(getApplication(), music = entry.isAudio)
                 } catch (e: Exception) { if (e is CancellationException) throw e; notice(readableError(e)) }
             }
             return
         }
+        // Moving to another image within the same open gallery keeps the pager & filmstrip alive.
+        val existingPreview = state.value.preview
+        if (entry.isImage && existingPreview?.entry?.isImage == true && existingPreview.gallery.any { it.id == entry.id }) {
+            selectGalleryImage(entry)
+            return
+        }
         // Moving between images keeps the viewer session; a fresh open starts a new one.
-        val viewedImage = if (state.value.preview?.entry?.isImage == true) lastViewedImageId else null
+        val viewedImage = if (existingPreview?.entry?.isImage == true) lastViewedImageId else null
         closePreview()
         lastViewedImageId = viewedImage
         textHistory.clear()
         viewing?.cancel()
         val generation = ++viewGeneration
-        val images = state.value.entries.filter { it.isImage }
-        val position = images.indexOfFirst { it.id == entry.id }
-        mutableState.update { it.copy(preview = PreviewState(entry, previous = images.getOrNull(position - 1), next = if (position >= 0) images.getOrNull(position + 1) else null)) }
+        val visibleImages = if (entry.isImage) visibleEntries().filter { it.isImage } else emptyList()
+        val gallery = if (entry.isImage) (visibleImages.takeIf { list -> list.any { it.id == entry.id } } ?: listOf(entry)) else emptyList()
+        val position = imageGallery(gallery).indexOf(entry.id)
+        val instantAsset = if (entry.isImage) localImageFile(entry) else null
+        val newPreview = PreviewState(
+            entry,
+            loading = instantAsset == null,
+            previous = if (position > 0) gallery[position - 1] else null,
+            next = if (position >= 0 && position + 1 < gallery.size) gallery[position + 1] else null,
+            gallery = gallery,
+            asset = instantAsset,
+        )
+        mutableState.update { it.copy(preview = newPreview) }
+        if (instantAsset != null) {
+            if (entry.isImage) prefetchGalleryNeighbors(gallery, position, newPreview.token)
+            return
+        }
         if (!entry.isImage && !entry.isText && !entry.isPdf && !entry.isArchive) {
             mutableState.update { it.copy(preview = it.preview?.copy(loading = false, error = "이 파일 형식은 내장 뷰어에서 지원하지 않습니다. 다른 앱으로 열어 주세요.", unsupported = true)) }
             return
@@ -501,10 +711,23 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                         if (generation == viewGeneration) mutableState.update { it.copy(preview = it.preview?.copy(read = bytes, total = total)) }
                     }
                 }
-                val lease = if (entry.isImage) graph.cache.full(source, entry, if (isLocalSource(entry.location.sourceId)) Long.MAX_VALUE else IMAGE_LIMIT, progress) else null
+                val lease = if (entry.isImage) graph.cache.full(source, entry, if (isLocalSource(entry.location.sourceId)) Long.MAX_VALUE else IMAGE_LIMIT, trustEntry = true, progress = progress) else null
                 if (generation != viewGeneration) { lease?.close(); return@launch }
-                imageLease = lease
-                val document = if (entry.isText) TextDocument.read(source, entry) else null
+                if (lease != null) {
+                    if (entry.isImage) {
+                        val keepIds = ((position - 2).coerceAtLeast(0)..(position + 3).coerceAtMost(gallery.lastIndex))
+                            .mapNotNull { gallery.getOrNull(it)?.id }.toSet() + entry.id
+                        rememberGalleryLease(entry.id, lease, keepIds)
+                    } else {
+                        imageLease = lease
+                    }
+                }
+                var pendingSession: TextDocument.Session? = null
+                val document = if (entry.isText) {
+                    val session = TextDocument.Session(source, entry)
+                    pendingSession = session
+                    try { session.read() } catch (e: Exception) { pendingSession = null; runCatching { session.close() }; throw e }
+                } else null
                 val text = document?.let { TextPreview(it.bytes, !it.complete) }
                 // Opened documents belong to this load until the preview state takes them; a cancelled or
                 // superseded load closes them, or the PDF process binding and cache pins would leak.
@@ -514,10 +737,14 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                     archive = if (entry.isArchive) ArchiveDocument.open(graph.cache.channel(source, entry), ArchiveFormat.detect(entry.name) ?: ArchiveFormat.Zip) else null
                     val decoded = withContext(Dispatchers.Default) { document?.decode().orEmpty() }
                     if (generation == viewGeneration) {
+                        textSession = pendingSession
+                        pendingSession = null
                         mutableState.update { it.copy(preview = it.preview?.copy(loading = false, asset = lease?.file, text = text, document = document, decodedText = decoded, pdf = pdf, archive = archive)) }
                         handedOver = true
+                        if (entry.isImage) prefetchGalleryNeighbors(gallery, position, newPreview.token)
                     }
                 } finally {
+                    pendingSession?.let { s -> graph.scope.launch { runCatching { s.close() } } }
                     if (!handedOver && (pdf != null || archive != null)) { val p = pdf; val a = archive; graph.scope.launch { p?.close(); a?.close() } }
                 }
             } catch (e: CancellationException) { throw e }
@@ -527,8 +754,13 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
 
     fun closePreview() {
         lastViewedImageId = null
+        recentJob?.cancel(); recentJob = null
         viewing?.cancel(); viewGeneration++
         imageLease?.close(); imageLease = null
+        val s = textSession
+        textSession = null
+        if (s != null) graph.scope.launch { runCatching { s.close() } }
+        clearGalleryLeases()
         val old = state.value.preview
         if (old?.pdf != null || old?.archive != null) graph.scope.launch { old.pdf?.close(); old.archive?.close() }
         mutableState.update { it.copy(preview = null) }
@@ -545,7 +777,8 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         viewing = viewModelScope.launch {
             try {
                 val maximum = if (document.complete && document.start == 0L) TextDocument.EDIT_LIMIT else TextDocument.CHUNK
-                val doc = TextDocument.read(provider(preview.entry.location.sourceId), preview.entry, maximum, cp949, expected = document.revision)
+                val doc = textSession?.read(maximum, cp949, 0, document.revision)
+                    ?: TextDocument.read(provider(preview.entry.location.sourceId), preview.entry, maximum, cp949, expected = document.revision)
                 val decoded = withContext(Dispatchers.Default) { doc.decode() }
                 if (generation == viewGeneration) mutableState.update { it.copy(preview = preview.copy(loading = false, cp949 = cp949, decodedText = decoded, document = doc, text = TextPreview(doc.bytes, !doc.complete))) }
             } catch (e: CancellationException) { throw e }
@@ -594,7 +827,7 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                     edit.existing?.let { previous ->
                         val pending = graph.dao.tasks().first().any { it.state !in listOf("COMPLETE", "CANCELLED") && it.payload.contains(previous.id) }
                         if (pending) throw StorageException(StorageError.BUSY, "이 연결의 파일 작업을 완료하거나 취소한 뒤 수정해 주세요.")
-                        if ((previous.url != edit.url || previous.username != edit.username) && graph.dao.trashItems().first().any { it.source == previous.id && it.state != "RESTORED" }) throw StorageException(StorageError.BUSY, "이 연결의 휴지통 항목을 복원하거나 비운 뒤 주소·계정을 변경해 주세요. 새 연결을 추가할 수도 있습니다.")
+                        if ((previous.url != edit.url || previous.username != edit.username) && graph.dao.hasActiveTrashForSource(previous.id)) throw StorageException(StorageError.BUSY, "이 연결의 휴지통 항목을 복원하거나 비운 뒤 주소·계정을 변경해 주세요. 새 연결을 추가할 수도 있습니다.")
                     }
                     // An SFTP server whose key the user has not accepted asks for that first, so saving never skips it.
                     val address = validatedAddress(edit.url)
@@ -631,9 +864,12 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     fun removeConnection(profile: ConnectionProfile) {
         viewModelScope.launch {
             try {
-                if (graph.dao.tasks().first().any { it.state !in listOf("COMPLETE", "CANCELLED") && it.payload.contains(profile.id) } || graph.dao.trashItems().first().any { it.source == profile.id && it.state != "RESTORED" }) throw StorageException(StorageError.BUSY, "진행 중 작업과 휴지통을 먼저 정리해 주세요.")
+                if (graph.dao.tasks().first().any { it.state !in listOf("COMPLETE", "CANCELLED") && it.payload.contains(profile.id) } || graph.dao.hasActiveTrashForSource(profile.id)) throw StorageException(StorageError.BUSY, "진행 중 작업과 휴지통을 먼저 정리해 주세요.")
                 cache.clearSource(profile.id)
                 graph.cache.clearSource(profile.id)
+                graph.repository.evict(profile.id)
+                graph.backups.rules.value.filter { it.destination.sourceId == profile.id }.forEach { graph.backups.remove(it.id) }
+                syncBackups()
                 store.remove(profile.id)
                 folders.keys.filter { it.startsWith("${profile.id}:") }.forEach { folders.remove(it) }
             } catch (e: Exception) {
@@ -671,9 +907,11 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     /** A confirmation that something worked: shown briefly as a snackbar above the dock. */
     fun inform(message: String, action: String? = null, run: (() -> Unit)? = null) { mutableState.update { it.copy(toast = Toast(message, action = action, run = run)) } }
     fun toastShown(id: Long) { mutableState.update { if (it.toast?.id == id) it.copy(toast = null) else it } }
-    fun visibleEntries(): List<FileEntry> = filters().let { filters ->
-        val now = System.currentTimeMillis()
-        (state.value.searchResults ?: state.value.entries).filter { (settings.value.showHidden || !it.name.startsWith('.')) && it.name.contains(state.value.query, ignoreCase = true) && filters.matches(it, now) }
+    fun visibleEntries(): List<FileEntry> {
+        val current = state.value
+        val entries = current.searchResults ?: current.entries
+        return visibleCache.get(entries, settings.value.showHidden, current.query,
+            SearchFilters(current.kind, current.date, current.size), System.currentTimeMillis())
     }
     fun select(entry: FileEntry) { mutableState.update { it.copy(selected = if (entry.id in it.selected) it.selected - entry.id else it.selected + entry.id) } }
     internal fun paintSelection(ids: Set<String>, selecting: Boolean, origin: ExplorerState) {
@@ -681,12 +919,21 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         mutableState.update { current ->
             if (current.location != origin.location || current.viewportEpoch != origin.viewportEpoch ||
                 current.query != origin.query || current.kind != origin.kind || current.date != origin.date || current.size != origin.size || current.preview != null) current
-            else current.copy(selected = if (selecting) current.selected + ids else current.selected - ids)
+            else if (selecting) if (current.selected.containsAll(ids)) current else current.copy(selected = current.selected + ids)
+            else if (ids.none { it in current.selected }) current else current.copy(selected = current.selected - ids)
         }
     }
-    fun selectAll() { mutableState.update { it.copy(selected = visibleEntries().map { e -> e.id }.toSet()) } }
-    fun clearSelection() { mutableState.update { it.copy(selected = emptySet()) } }
-    fun selection() = (state.value.searchResults ?: state.value.entries).filter { it.id in state.value.selected }
+    fun selectAll() {
+        val ids = visibleEntries().mapTo(HashSet()) { e -> e.id }
+        mutableState.update { if (it.selected == ids) it else it.copy(selected = ids) }
+    }
+    fun clearSelection() { mutableState.update { if (it.selected.isEmpty()) it else it.copy(selected = emptySet()) } }
+    fun selection(): List<FileEntry> {
+        val current = state.value
+        val entries = current.searchResults ?: current.entries
+        val resolver = selectionResolver ?: SelectionResolver().also { selectionResolver = it }
+        return resolver.resolve(entries, current.selected)
+    }
     /** Folder position from before the search; a changed query or type starts results at the top, clearing the query returns here. */
     private var searchReturn: ViewportAnchor? = null
     fun query(value: String) {
@@ -709,26 +956,29 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         mutableState.update { it.copy(searching = true, searchResults = emptyList()) }
         searching = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val source = provider(root.sourceId); val queue = ArrayDeque<StorageLocation>(); queue.add(root)
-                val found = mutableListOf<FileEntry>()
-                // Results are sorted and shown at most every SEARCH_PUBLISH_MS and once at the end, not after every folder:
-                // each publish sorts everything found so far and recomposes the list.
-                var published = 0; var lastPublish = 0L
-                while (queue.isNotEmpty()) {
-                    ensureActive()
-                    val entries = source.list(queue.removeFirst()).filterNot { OperationEngine.isManagedName(it.name) }
-                    for (entry in entries) {
-                        if (entry.name.contains(term, true) && (term.isNotBlank() || filters.matches(entry))) found += entry
-                        if (entry.isDirectory && !entry.isLink && (settings.value.showHidden || !entry.name.startsWith('.'))) queue.add(entry.location)
-                    }
-                    ensureActive()
-                    val now = System.nanoTime()
-                    if (found.size != published && (queue.isEmpty() || now - lastPublish >= SEARCH_PUBLISH_MS * 1_000_000)) {
-                        published = found.size; lastPublish = now
-                        val snapshot = found.toList()
-                        if (generation == searchGeneration) mutableState.update { it.copy(searchResults = sortedEntries(snapshot, SortSpec(it.sort, it.direction))) }
+                val source = provider(root.sourceId)
+                val showHidden = settings.value.showHidden
+                val startedAt = System.currentTimeMillis()
+                val spec = SortSpec(state.value.sort, state.value.direction)
+                var published = 0
+                suspend fun publish(snapshot: List<FileEntry>) {
+                    if (snapshot.size == published) return
+                    // Sort off the state-update path so a concurrent UI update never re-runs the whole sort.
+                    val sorted = withContext(Dispatchers.Default) { sortedEntries(snapshot, spec) }
+                    published = snapshot.size
+                    if (generation == searchGeneration) mutableState.update { current ->
+                        current.copy(searchResults = if (current.sort == spec.order && current.direction == spec.direction) sorted
+                            else sortedEntries(snapshot, SortSpec(current.sort, current.direction)))
                     }
                 }
+                val result = RecursiveSearch.search(
+                    provider = source,
+                    root = root,
+                    showHidden = showHidden,
+                    matches = { entry -> entry.name.contains(term, true) && (term.isNotBlank() || filters.matches(entry, startedAt)) },
+                    publishIntervalNs = SEARCH_PUBLISH_MS * 1_000_000,
+                ) { snapshot -> publish(snapshot) }
+                publish(result)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { if (generation == searchGeneration) notice("일부 폴더를 검색하지 못했습니다. ${readableError(e)}") }
             finally { if (generation == searchGeneration) mutableState.update { it.copy(searching = false) } }
@@ -787,7 +1037,8 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                 // History changes only once the chunk is shown, so a failed or cancelled read leaves '이전' where it was.
                 val offset = if (forEdit) 0 else if (previous) textHistory.lastOrNull() ?: 0 else old.start + old.bytes.size
                 val maximum = if (forEdit) TextDocument.EDIT_LIMIT else TextDocument.CHUNK
-                val doc = TextDocument.read(provider(current.entry.location.sourceId), current.entry, maximum, current.cp949, offset, old.revision, old.charset.name())
+                val doc = textSession?.read(maximum, current.cp949, offset, old.revision, old.charset.name())
+                    ?: TextDocument.read(provider(current.entry.location.sourceId), current.entry, maximum, current.cp949, offset, old.revision, old.charset.name())
                 val decoded = withContext(Dispatchers.Default) { doc.decode() }
                 if (generation == viewGeneration) {
                     mutableState.update { it.copy(preview = current.copy(loading = false, document = doc, text = TextPreview(doc.bytes, !doc.complete), decodedText = decoded)) }
@@ -848,16 +1099,20 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         if (state.value.entries.any { it.name.equals(name, ignoreCase = true) }) { notice("같은 이름의 항목이 이미 있습니다."); return }
         enqueue("NEWFILE", emptyList(), folder.child(name))
     }
+    fun renameContext(): BatchRenameContext =
+        BatchRename.prepare(selection(), state.value.searchResults ?: state.value.entries)
     fun renamePlan(template: String, find: String, replace: String, start: Int): RenamePlan =
-        BatchRename.plan(selection(), state.value.entries, template, find, replace, start)
+        renameContext().plan(template, find, replace, start)
     fun batchRename(plan: RenamePlan) {
         if (!plan.valid) return
         val names = JSONObject().apply { plan.renames.forEach { put(it.entry.location.encode(), it.name) } }
         enqueue("RENAME", plan.renames.map { it.entry.location }, extra = JSONObject().put("names", names))
     }
     /** Shares the selected files. Server files are fetched first under the same cancellable progress dialog as "open with". */
-    fun shareSelected() {
-        val selected = selection().filterNot { it.isDirectory }
+    fun shareSelected() = shareEntries(selection())
+
+    private fun shareEntries(entries: List<FileEntry>) {
+        val selected = entries.filterNot { it.isDirectory }
         if (selected.isEmpty()) return
         selected.firstOrNull { it.accessError != null }?.let { notice(it.accessError); return }
         handing?.cancel()
@@ -941,6 +1196,8 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     }
     /** Server files kept on the phone, by server location key. */
     val kept = graph.repository.offline.kept
+    /** Total bytes the kept copies take, cached so the home row never stats every file. */
+    val offlineBytes = graph.repository.offline.usedBytesFlow
     /** The server location a file stands for: itself, or the original of a kept copy. */
     fun origin(entry: FileEntry): StorageLocation? = if (entry.location.sourceId == OFFLINE_SOURCE) graph.repository.offline.byLocation(entry.location)?.origin
         else entry.location.takeUnless { isDeviceSource(it.sourceId) }
@@ -957,16 +1214,13 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         mutableState.update { it.copy(handoff = Handoff(label, total = total, title = "기기에 보관")) }
         handing = viewModelScope.launch {
             try {
-                var done = 0L; var lastProgress = 0L
-                for (entry in files) {
-                    val kept = graph.repository.offline.keep(provider(entry.location.sourceId), entry) { bytes, _ ->
-                        val now = System.nanoTime()
-                        if (now - lastProgress >= 100_000_000) {
-                            lastProgress = now
-                            mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = done + bytes)) else it }
-                        }
+                var lastProgress = 0L
+                graph.repository.offline.keepAll(files, providerFor = { location -> provider(location.sourceId) }) { bytes, _ ->
+                    val now = System.nanoTime()
+                    if (now - lastProgress >= 100_000_000) {
+                        lastProgress = now
+                        mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = bytes)) else it }
                     }
-                    done += kept.file.length()
                 }
                 clearSelection()
                 inform(if (files.size == 1) "‘${files.single().name}’을 기기에 보관했습니다. 연결 없이도 열 수 있습니다." else "${files.size}개 파일을 기기에 보관했습니다.")
@@ -1072,14 +1326,17 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
                 val phone = provider(LOCAL_SOURCE) as WritableStorageProvider
                 for (entry in files) {
                     val item = vault.item(entry.location) ?: throw StorageException(StorageError.NOT_FOUND, "보관함에서 ‘${entry.name}’을 찾을 수 없습니다.")
-                    val origin = item.origin?.parent()?.takeIf { it.sourceId == LOCAL_SOURCE }
-                    val folder = origin?.takeIf { runCatching { phone.find(it)?.isDirectory == true }.getOrDefault(false) } ?: StorageLocation(LOCAL_SOURCE, Environment.DIRECTORY_DOWNLOADS)
+                    val origin = item.origin?.parent()?.takeIf { isLocalSource(it.sourceId) }
+                    val originWriter = origin?.let { runCatching { provider(it.sourceId) as? WritableStorageProvider }.getOrNull()?.takeIf { w -> w.capabilities.writable } }
+                    val canRestoreOrigin = origin != null && originWriter != null && runCatching { originWriter.find(origin)?.isDirectory == true }.getOrDefault(false)
+                    val destinationWriter = if (canRestoreOrigin) originWriter!! else phone
+                    val folder = if (canRestoreOrigin) origin!! else StorageLocation(LOCAL_SOURCE, Environment.DIRECTORY_DOWNLOADS)
                     var target = folder.child(item.name)
-                    if (phone.find(target) != null) target = OperationEngine.uniqueName(phone, target)
+                    if (destinationWriter.find(target) != null) target = OperationEngine.uniqueName(destinationWriter, target)
                     val plain = vault.open(item)
-                    phone.put(target, plain.length(), { plain.inputStream() }, createOnly = true) { report(done + it) }
+                    destinationWriter.put(target, plain.length(), { plain.inputStream() }, createOnly = true) { report(done + it) }
                     vault.delete(listOf(item))
-                    done += item.size; places += folder.path.ifEmpty { "휴대폰 저장소" }
+                    done += item.size; places += folder.path.ifEmpty { sourceName(folder.sourceId) }
                 }
                 clearSelection()
                 inform("${if (files.size == 1) "‘${files.single().name}’을" else "${files.size}개 파일을"} ${places.singleOrNull()?.let { "‘$it’ 폴더로" } ?: "원래 폴더로"} 꺼냈습니다.")
@@ -1185,8 +1442,10 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
         mutableState.update { it.copy(handoff = Handoff(if (items.size == 1) "받은 파일" else "받은 파일 ${items.size}개", title = title)) }
         handing = viewModelScope.launch {
             try {
+                val pacer = ProgressPacer()
                 val locations = graph.repository.inbox.receive(getApplication<Application>().contentResolver, items) { bytes, total ->
-                    mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = bytes, total = total)) else it }
+                    // Same 100 ms pace as the other hand-off dialogs; every chunk would recompose the workspace thousands of times.
+                    if (pacer.shouldEmit(bytes, total)) mutableState.update { if (generation == handoffGeneration) it.copy(handoff = it.handoff?.copy(read = bytes, total = total)) else it }
                 }
                 if (generation == handoffGeneration) ready(locations) else graph.repository.inbox.discard(locations)
             } catch (e: CancellationException) { throw e }
@@ -1228,21 +1487,31 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     val analysis = MutableStateFlow<AnalysisState?>(null)
     private var analyzing: Job? = null
 
-    /** Measures [location]'s tree. Duplicates are hashed only on local sources, where reading costs no download. */
+    /** Measures [location]'s tree. Duplicates are hashed only on writable local sources, avoiding remote downloads, vault decryption, or unusable trash actions. */
     fun analyze(location: StorageLocation? = state.value.location) {
         location ?: return
         analyzing?.cancel()
         analysis.value = AnalysisState(location)
         analyzing = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val local = isDeviceSource(location.sourceId)
+                val source = provider(location.sourceId)
+                val findDuplicates = isLocalSource(location.sourceId) && source.capabilities.writable
                 val report = StorageAnalyzer(isManagedName = OperationEngine::isManagedName)
-                    .analyze(provider(location.sourceId), location, settings.value.showHidden, findDuplicates = local) { p ->
+                    .analyze(source, location, settings.value.showHidden, findDuplicates = findDuplicates) { p ->
                         analysis.update { if (it?.root == location) it.copy(progress = p) else it }
                     }
                 analysis.update { if (it?.root == location) it.copy(running = false, report = report) else it }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { analysis.update { if (it?.root == location) it.copy(running = false, error = readableError(e)) else it } }
+        }
+    }
+    fun clearFinishedTasks() {
+        viewModelScope.launch {
+            val finished = graph.dao.finishedTasks().map { it.id }
+            if (finished.isEmpty()) return@launch
+            graph.dao.forgetTaskItems(finished)
+            graph.dao.forgetTasks(finished)
+            inform("완료된 작업 기록 ${finished.size}건을 정리했습니다.")
         }
     }
     fun cancelAnalysis() { analyzing?.cancel(); analysis.update { it?.copy(running = false) } }
@@ -1266,5 +1535,11 @@ class ExplorerViewModel(application: Application, private val saved: SavedStateH
     }
 
     fun cancelOpenWith() { handoffGeneration++; handing?.cancel(); handing = null; mutableState.update { it.copy(handoff = null) } }
-    override fun onCleared() { closePreview(); sharing.forEach { it.close() }; handoffs.forEach { it.close() }; super.onCleared() }
+    override fun onCleared() {
+        closePreview()
+        val s = textSession
+        textSession = null
+        if (s != null) graph.scope.launch { runCatching { s.close() } }
+        sharing.forEach { it.close() }; handoffs.forEach { it.close() }; super.onCleared()
+    }
 }

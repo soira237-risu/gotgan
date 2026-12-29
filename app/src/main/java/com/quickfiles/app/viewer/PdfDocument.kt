@@ -11,6 +11,7 @@ import com.quickfiles.app.AppGraph
 import com.quickfiles.app.storage.FileEntry
 import kotlinx.coroutines.*
 import java.io.Closeable
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 
@@ -21,21 +22,24 @@ class PdfDocument private constructor(private val context: Context, private val 
     // Sized from the dimensions, which stay readable after a caller recycles a page it was given; byteCount drops to 0
     // then, and LruCache refuses a size that changes while the entry is cached.
     private val rendered = object : LruCache<Long, Bitmap>(RENDER_CACHE_BYTES) { override fun sizeOf(key: Long, value: Bitmap) = value.width * value.height * 4 }
+    private val queue = PdfRenderQueue()
 
     suspend fun render(page: Int, width: Int): Bitmap = withContext(Dispatchers.IO) {
         val key = page.toLong() shl 32 or width.toLong()
-        rendered.get(key)?.let { if (!it.isRecycled) return@withContext it else rendered.remove(key) }
-        val (read, write) = ParcelFileDescriptor.createPipe()
-        val bitmap = coroutineScope {
-            // The service writes into the pipe while this side reads, so neither waits on a full pipe buffer.
-            val pixels = async { ParcelFileDescriptor.AutoCloseInputStream(read).use { readPage(java.io.DataInputStream(it.buffered(256 * 1024))) } }
-            try { write.use { service.render(page, width, it) } } catch (e: Exception) { pixels.cancel(); throw e }
-            pixels.await()
+        queue.render(cached = {
+            rendered.get(key)?.let { if (!it.isRecycled) it else { rendered.remove(key); null } }
+        }, store = { rendered.put(key, it) }) {
+            val (read, write) = ParcelFileDescriptor.createPipe()
+            coroutineScope {
+                // The service writes into the pipe while this side reads, so neither waits on a full pipe buffer.
+                val pixels = async { ParcelFileDescriptor.AutoCloseInputStream(read).use { readPage(java.io.DataInputStream(it.buffered(256 * 1024))) } }
+                try { write.use { service.render(page, width, it) } } catch (e: Exception) { pixels.cancel(); throw e }
+                pixels.await()
+            }
         }
-        rendered.put(key, bitmap)
-        bitmap
     }
     override fun close() {
+        queue.close()
         rendered.evictAll()
         runCatching { service.close() }; runCatching { context.unbindService(connection) }
         runCatching { input.close() }; runCatching { channel.close() }; thread.quitSafely()
@@ -82,5 +86,115 @@ class PdfDocument private constructor(private val context: Context, private val 
                 input?.close(); channel.close(); thread.quitSafely(); throw e
             }
         }
+    }
+}
+
+/**
+ * Client-side gate in front of the remote `@Synchronized` [IPdfService.render].
+ *
+ * Compose cancels a page's render coroutine as soon as it leaves the viewport, but a cancelled
+ * coroutine already inside the synchronous Binder call stays queued on the remote lock. Waiting
+ * for the single permit before entering Binder removes cancelled requests from the queue without
+ * ever crossing IPC, lets only one render be in flight instead of dozens, and re-checks the page
+ * cache after acquiring it so duplicate requests for the same page and width render once.
+ */
+internal class PdfRenderQueue : Closeable {
+    private val lock = Any()
+    private var busy = false
+    @Volatile private var closed = false
+    private val waiters = ArrayDeque<Waiter>()
+
+    private class Waiter {
+        lateinit var cont: CancellableContinuation<Unit>
+        // Both flags are guarded by lock.
+        var owned = false
+        var queued = false
+    }
+
+    suspend fun <T> render(cached: () -> T?, store: (T) -> Unit, block: suspend () -> T): T {
+        cached()?.let { return it }
+        val permit = acquire()
+        try {
+            currentCoroutineContext().ensureActive()
+            if (closed) throw IOException("PDF 문서가 닫혔습니다.")
+            cached()?.let { return it }
+            currentCoroutineContext().ensureActive()
+            val result = block()
+            store(result)
+            return result
+        } finally {
+            release(permit)
+        }
+    }
+
+    private suspend fun acquire(): Waiter {
+        val waiter = Waiter()
+        suspendCancellableCoroutine<Unit> { cont ->
+            waiter.cont = cont
+            var closedNow = false
+            // Only the immediate grant resumes here. A queued waiter may already have been handed the permit, and resumed,
+            // by release() on another thread before this block ends.
+            var granted = false
+            synchronized(lock) {
+                when {
+                    closed -> closedNow = true
+                    !busy -> { busy = true; waiter.owned = true; granted = true }
+                    else -> { waiter.queued = true; waiters.addLast(waiter) }
+                }
+            }
+            if (closedNow) {
+                cont.resumeWith(Result.failure(IOException("PDF 문서가 닫혔습니다.")))
+                return@suspendCancellableCoroutine
+            }
+            cont.invokeOnCancellation {
+                var next: Waiter? = null
+                synchronized(lock) {
+                    if (waiter.owned) {
+                        waiter.owned = false
+                        busy = false
+                        next = takeNextLocked()
+                    } else if (waiter.queued) {
+                        waiters.remove(waiter)
+                        waiter.queued = false
+                    }
+                }
+                next?.cont?.resumeWith(Result.success(Unit))
+            }
+            if (granted) cont.resumeWith(Result.success(Unit))
+        }
+        return waiter
+    }
+
+    /** Must be called while holding [lock]. */
+    private fun takeNextLocked(): Waiter? {
+        if (closed) return null
+        val next = waiters.removeFirstOrNull() ?: return null
+        next.queued = false
+        next.owned = true
+        busy = true
+        return next
+    }
+
+    private fun release(waiter: Waiter) {
+        var next: Waiter? = null
+        synchronized(lock) {
+            if (!waiter.owned) return
+            waiter.owned = false
+            busy = false
+            next = takeNextLocked()
+        }
+        next?.cont?.resumeWith(Result.success(Unit))
+    }
+
+    override fun close() {
+        val pending = ArrayList<Waiter>()
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+            pending.addAll(waiters)
+            waiters.clear()
+            pending.forEach { it.queued = false }
+        }
+        pending.forEach { it.cont.resumeWith(Result.failure(IOException("PDF 문서가 닫혔습니다."))) }
     }
 }

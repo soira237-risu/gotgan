@@ -147,7 +147,7 @@ fun GotganTheme(darkOverride: Boolean? = null, manageSystemBars: Boolean = true,
         themeExtras(dark, themeColors(context, false, settings.colorTheme), themeColors(context, true, settings.colorTheme))
     }
     val view = LocalView.current
-    SideEffect {
+    LaunchedEffect(view, dark, colors.background, manageSystemBars) {
         val activity = generateSequence(view.context) { (it as? android.content.ContextWrapper)?.baseContext }
             .filterIsInstance<android.app.Activity>().firstOrNull()
         if (manageSystemBars) activity?.window?.let { window ->
@@ -159,6 +159,7 @@ fun GotganTheme(darkOverride: Boolean? = null, manageSystemBars: Boolean = true,
         }
     }
     val glass = remember(colors, dark, oled) { if (!dark) lightGlass(colors.surface) else if (oled) MediaGlass.copy(regular = .76f, thick = .9f) else darkGlass(colors.surfaceContainer) }
-    MaterialTheme(colorScheme = colors, typography = AppTypography, shapes = AppShapes,
+    // Material 3 Expressive: the components' springs (and the app's own, see MaterialMotion) use the expressive scheme.
+    MaterialExpressiveTheme(colorScheme = colors, motionScheme = MotionScheme.expressive(), typography = AppTypography, shapes = AppShapes,
         content = { CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface, LocalGlass provides glass, LocalThemeExtras provides extras) { content() } })
 }

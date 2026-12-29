@@ -27,6 +27,14 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.unit.LayoutDirection
+import kotlin.math.floor
 
 /** Thin: buttons over photos. Regular: dock, header buttons, mini player. Thick: sheets and popovers. */
 enum class GlassLevel { THIN, REGULAR, THICK }
@@ -79,6 +87,38 @@ fun Modifier.glass(colors: GlassColors, shape: Shape = CircleShape, level: Glass
         }
 
 /**
+ * [glass] for one half of a connected pair, whose [inner] corners differ from its [outer] ones, over an accent [fill].
+ * Clipping to unequal corners is a general path for the renderer and made the first frame of a folder about 40% slower
+ * (software GPU, 2026-12-29), so this never clips: each side is an evenly rounded rectangle cut straight down the middle,
+ * where both have the same straight edges, and the edge lines are inset. Callers clip only while a ripple shows.
+ */
+fun Modifier.glassHalf(colors: GlassColors, outer: Dp, inner: Dp, first: Boolean, fill: Color, level: GlassLevel = GlassLevel.REGULAR): Modifier =
+    drawWithCache {
+        val middle = floor(size.width / 2)
+        val leftOuter = first == (layoutDirection == LayoutDirection.Ltr)
+        val edge = Brush.verticalGradient(listOf(colors.highlight, colors.lowlight))
+        val highlight = Stroke(1.dp.toPx())
+        val hairline = Stroke(.5.dp.toPx())
+        fun DrawScope.shape(brush: Brush, stroke: Stroke?) {
+            val inset = (stroke?.width ?: 0f) / 2
+            for (left in listOf(true, false)) {
+                val radius = (if (left == leftOuter) outer else inner).toPx().coerceAtMost(size.minDimension / 2) - inset
+                clipRect(left = if (left) 0f else middle, right = if (left) middle else size.width) {
+                    drawRoundRect(brush, Offset(inset, inset), Size(size.width - 2 * inset, size.height - 2 * inset), CornerRadius(radius.coerceAtLeast(0f)), style = stroke ?: Fill)
+                }
+            }
+        }
+        val tint = SolidColor(colors.tint(level)); val accent = SolidColor(fill); val outline = SolidColor(colors.hairline)
+        onDrawWithContent {
+            shape(tint, null)
+            if (fill.alpha > 0f) shape(accent, null)
+            drawContent()
+            shape(edge, highlight)
+            shape(outline, hairline)
+        }
+    }
+
+/**
  * Content recorded once per frame so floating glass can blur what lies behind it.
  * [frame] changes whenever the source redraws, invalidating the glass that samples it.
  */
@@ -98,6 +138,40 @@ fun rememberBackdrop(fill: Color): Backdrop {
 
 val LocalBackdrop = staticCompositionLocalOf<Backdrop?> { null }
 
+/** Backdrop blur needs `RenderEffect`, which exists only on API 31+. Older versions draw the tint alone. */
+internal fun supportsBackdropBlur(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+    sdkInt >= Build.VERSION_CODES.S
+
+/**
+ * Keeps one blur effect per distinct pixel radius, so redraws that only advance [Backdrop.frame]
+ * do not allocate a new `BlurEffect` or reassign `RenderNode.renderEffect` on every frame.
+ * [getIfChanged] returns null when the current radius was already applied to this cache's layer.
+ */
+internal class BlurEffectCache<T : Any>(private val create: (Float) -> T) {
+    private var cachedPx: Float = Float.NaN
+    private var cached: T? = null
+
+    fun get(px: Float): T {
+        val current = cached
+        if (current != null && same(px, cachedPx)) return current
+        return create(px).also {
+            cachedPx = px
+            cached = it
+        }
+    }
+
+    fun getIfChanged(px: Float): T? {
+        val current = cached
+        if (current != null && same(px, cachedPx)) return null
+        return create(px).also {
+            cachedPx = px
+            cached = it
+        }
+    }
+
+    private fun same(a: Float, b: Float): Boolean = a == b || (a.isNaN() && b.isNaN())
+}
+
 /**
  * Records this content into [backdrop]; it still draws normally.
  * The frame is bumped without observing it, and the source is its own layer so it re-records only
@@ -105,8 +179,10 @@ val LocalBackdrop = staticCompositionLocalOf<Backdrop?> { null }
  * by [Backdrop.frame] re-records the shared parent and re-runs this draw; either way the window
  * draws on every vsync while nothing moves.
  */
-fun Modifier.backdropSource(backdrop: Backdrop): Modifier =
-    onGloballyPositioned { backdrop.origin = it.positionInRoot() }
+fun Modifier.backdropSource(backdrop: Backdrop): Modifier {
+    // On API < 31 no glass reads the recorded layer, so skip the full-screen offscreen recording entirely.
+    if (!supportsBackdropBlur()) return this
+    return onGloballyPositioned { backdrop.origin = it.positionInRoot() }
         .graphicsLayer {}
         .drawWithContent {
             backdrop.layer.record { this@drawWithContent.drawContent() }
@@ -115,17 +191,20 @@ fun Modifier.backdropSource(backdrop: Backdrop): Modifier =
             // itself and redraw the whole source every frame. Only the glass sampling the backdrop should follow it.
             Snapshot.withoutReadObservation { backdrop.frame++ }
         }
+}
 
 /** Real blur of the recorded backdrop on API 31+; older versions keep the translucent tint only. */
 @Composable
 fun Modifier.backdropBlur(backdrop: Backdrop? = LocalBackdrop.current, radius: Dp = 24.dp): Modifier {
-    if (backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
+    if (backdrop == null || !supportsBackdropBlur()) return this
     val blur = rememberGraphicsLayer()
     var origin by remember { mutableStateOf(Offset.Zero) }
+    // Keyed on the layer: a replaced GraphicsLayer starts with no renderEffect and must receive it on first draw.
+    val effects = remember(blur) { BlurEffectCache { px -> BlurEffect(px, px, TileMode.Clamp) } }
     return onGloballyPositioned { origin = it.positionInRoot() }.drawBehind {
         backdrop.frame // Re-sample whenever the source redraws.
         val px = radius.toPx()
-        blur.renderEffect = BlurEffect(px, px, TileMode.Clamp)
+        effects.getIfChanged(px)?.let { blur.renderEffect = it }
         blur.record {
             drawRect(backdrop.fill)
             translate(backdrop.origin.x - origin.x, backdrop.origin.y - origin.y) { drawLayer(backdrop.layer) }
