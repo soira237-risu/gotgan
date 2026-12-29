@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.work.Configuration
 import com.quickfiles.app.operations.CrashLog
+import kotlinx.coroutines.launch
 import java.io.File
 
 open class GotganApplication : Application(), Configuration.Provider, AppGraphOwner {
@@ -19,7 +20,14 @@ open class GotganApplication : Application(), Configuration.Provider, AppGraphOw
     private val main = Handler(Looper.getMainLooper())
     private var started = 0
     /** Locks the vault once no Gotgan screen has been visible for [VAULT_GRACE_MS]. */
-    private val lockVault = Runnable { if (started == 0) appGraph.repository.vault.lock() }
+    private val lockVault = Runnable {
+        if (started == 0) {
+            if (appGraph.playback.details.value.mediaId.startsWith("${com.quickfiles.app.storage.VAULT_SOURCE}:")) {
+                appGraph.scope.launch { appGraph.playback.stop() }
+            }
+            appGraph.repository.vault.lock()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()

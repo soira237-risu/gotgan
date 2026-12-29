@@ -59,7 +59,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Android SDK packages
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" > /dev/null
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;37.0.0" > /dev/null
 
       - name: Release key
         if: env.HAS_KEY == 'true'
@@ -87,7 +87,7 @@ jobs:
         id: apk
         run: |
           apk=app/build/outputs/apk/release/app-release.apk
-          build_tools="$ANDROID_HOME/build-tools/35.0.0"
+          build_tools="$ANDROID_HOME/build-tools/37.0.0"
           "$build_tools/apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/certs.txt"
           badging=$("$build_tools/aapt2" dump badging "$apk" | head -1)
           echo "$badging"

@@ -73,9 +73,10 @@ internal fun ImagePreviewTransition(preview: PreviewState, model: ExplorerViewMo
         // Fade from dragging the image down, and shrink from a predictive back swipe.
         var pull by remember { mutableFloatStateOf(0f) }
         var backScale by remember { mutableFloatStateOf(1f) }
+        val currentEntryId by rememberUpdatedState(preview.entry.id)
         fun tile(): Pair<Rect, Painter>? {
             val box = container ?: return null
-            val ref = model.tiles[preview.entry.id] ?: return null
+            val ref = model.tiles[currentEntryId] ?: return null
             val coordinates = ref.coordinates()?.takeIf { it.isAttached } ?: return null
             val image = ref.image() ?: return null
             val bounds = coordinates.boundsInWindow().translate(-box.topLeft)
@@ -91,7 +92,7 @@ internal fun ImagePreviewTransition(preview: PreviewState, model: ExplorerViewMo
             return Rect(Offset((box.width - size.width) / 2, (box.height - size.height) / 2), size)
         }
         fun finish() {
-            if (model.flightEntryId == preview.entry.id) model.flightEntryId = null
+            if (model.flightEntryId == currentEntryId) model.flightEntryId = null
             if (model.state.value.preview?.token == preview.token) model.closePreview()
         }
         fun close(start: Rect? = null) {
@@ -108,7 +109,7 @@ internal fun ImagePreviewTransition(preview: PreviewState, model: ExplorerViewMo
                 if (target != null && origin != null) {
                     flyer = target.second; from = origin; to = target.first
                     flight.snapTo(0f)
-                    model.flightEntryId = preview.entry.id
+                    model.flightEntryId = currentEntryId
                     content.snapTo(0f); backScale = 1f
                     launch { backdrop.animateTo(0f, MaterialMotion.viewerExit()) }
                     flight.animateTo(1f, MaterialMotion.containerClose())
@@ -142,7 +143,7 @@ internal fun ImagePreviewTransition(preview: PreviewState, model: ExplorerViewMo
                 }
             }
         }
-        DisposableEffect(Unit) { onDispose { if (model.flightEntryId == preview.entry.id) model.flightEntryId = null } }
+        DisposableEffect(Unit) { onDispose { model.flightEntryId = null } }
         // Keep this callback enabled through its committed animation. Disabling it
         // mid-handler cancels the coroutine before the preview can be released.
         PredictiveBackHandler(enabled = backEnabled) { events ->
@@ -151,8 +152,8 @@ internal fun ImagePreviewTransition(preview: PreviewState, model: ExplorerViewMo
                 events.collect { backScale = 1f - .1f * it.progress.coerceIn(0f, 1f); pull = .6f * it.progress.coerceIn(0f, 1f) }
                 close()
             } catch (cancelled: CancellationException) {
-                scope.launch { animate(backScale, 1f, animationSpec = MaterialMotion.spatial()) { value, _ -> backScale = value } }
-                scope.launch { animate(pull, 0f, animationSpec = MaterialMotion.spatial()) { value, _ -> pull = value } }
+                scope.launch { animate(backScale, 1f, animationSpec = MaterialMotion.spatialSlow()) { value, _ -> backScale = value } }
+                scope.launch { animate(pull, 0f, animationSpec = MaterialMotion.spatialSlow()) { value, _ -> pull = value } }
                 throw cancelled
             }
         }
@@ -218,7 +219,7 @@ internal fun DocumentPreviewTransition(owner: Int?, preview: PreviewState?, mode
                 events.collect { edge = if (it.swipeEdge == androidx.activity.BackEventCompat.EDGE_RIGHT) -1f else 1f; back = it.progress.coerceIn(0f, 1f) }
                 shownModel?.closePreview()
             } catch (cancelled: CancellationException) {
-                scope.launch { animate(back, 0f, animationSpec = MaterialMotion.spatial()) { value, _ -> back = value } }
+                scope.launch { animate(back, 0f, animationSpec = MaterialMotion.spatialSlow()) { value, _ -> back = value } }
                 throw cancelled
             }
         }

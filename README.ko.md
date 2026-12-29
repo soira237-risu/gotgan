@@ -33,7 +33,7 @@
 
 ## 빌드
 
-JDK 17과 Android SDK 36이 필요합니다.
+JDK 17, Android SDK Platform 37.1과 Build Tools 37.0.0이 필요합니다.
 
 ```sh
 ./gradlew assembleDebug

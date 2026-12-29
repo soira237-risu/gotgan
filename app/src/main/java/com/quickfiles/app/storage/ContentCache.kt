@@ -179,12 +179,30 @@ class ContentCache(private val root: File, private val kept: suspend (StorageLoc
         }
         Lease(file) { unpin(file) }
     }
-    suspend fun full(provider: StorageProvider, supplied: FileEntry, maximum: Long = Long.MAX_VALUE, progress: (Long, Long?) -> Unit = { _, _ -> }): Lease = full(provider, supplied, null, maximum, progress)
+    /**
+     * [trustEntry]: [supplied] comes from a listing just shown, so a copy of that version (kept or cached) opens without
+     * asking the server, and a version with a strong tag downloads without a stat first; the read itself checks the tag.
+     * When the server has moved on, or that try fails, it goes the usual way.
+     */
+    suspend fun full(provider: StorageProvider, supplied: FileEntry, maximum: Long = Long.MAX_VALUE, trustEntry: Boolean = false, progress: (Long, Long?) -> Unit = { _, _ -> }): Lease {
+        if (trustEntry && provider !is FileBackedProvider) {
+            val copy = withContext(Dispatchers.IO) { kept(supplied.location)?.takeIf { it.file.isFile } }
+            if (copy != null && copy.revision.matches(supplied.revision)) return Lease(copy.file) {}
+            cached(supplied)?.let { return it }
+            if (copy == null && supplied.revision.strongEtag != null && supplied.size != null) {
+                // Tried outside the download below: a retry from inside it would wait for the lock of the same file version.
+                try { return full(provider, supplied, supplied, maximum, progress, trusted = true) }
+                catch (e: StorageException) { if (e.kind != StorageError.CONFLICT) throw e }
+            }
+        }
+        return full(provider, supplied, null, maximum, progress)
+    }
     /**
      * [fresh] is a stat the caller made just now, after its own kept-copy check, so the first try uses it instead of
      * asking the server again; a retry after a network failure looks again, as [full] always does.
+     * [trusted]: [fresh] is a listed version with a strong tag, which the read checks, so no stat follows the first try either.
      */
-    private suspend fun full(provider: StorageProvider, supplied: FileEntry, fresh: FileEntry?, maximum: Long = Long.MAX_VALUE, progress: (Long, Long?) -> Unit = { _, _ -> }): Lease {
+    private suspend fun full(provider: StorageProvider, supplied: FileEntry, fresh: FileEntry?, maximum: Long = Long.MAX_VALUE, progress: (Long, Long?) -> Unit = { _, _ -> }, trusted: Boolean = false): Lease {
         var given = fresh
         return retryRead { withContext(Dispatchers.IO) {
             val known = given.also { given = null }
@@ -228,7 +246,7 @@ class ContentCache(private val root: File, private val kept: suspend (StorageLoc
                                     if (entry.size != null && count != entry.size) throw StorageException(StorageError.NETWORK, "파일을 끝까지 읽지 못했습니다.")
                                 }
                             }
-                            if (!entry.revision.matches(provider.stat(entry.location).revision)) throw StorageException(StorageError.CONFLICT, "파일이 변경되었습니다. 다시 열어 주세요.")
+                            if (!(trusted && known != null) && !entry.revision.matches(provider.stat(entry.location).revision)) throw StorageException(StorageError.CONFLICT, "파일이 변경되었습니다. 다시 열어 주세요.")
                             check(part.renameTo(file)) { "캐시를 확정하지 못했습니다." }
                             synchronized(indexLock) {
                                 entries.remove(part)

@@ -202,4 +202,38 @@ class MediaThumbnailsTest {
         assertNull(thumbs.cached(locked))
         assertNull(thumbs.cached(server("secret.jpg", source = VAULT_SOURCE)))
     }
+
+    @Test fun rangedBlocksRecordsTransientStorageError() {
+        val entry = FileEntry(StorageLocation("nas", "clip.mp4"), "clip.mp4", false, 4096)
+        val failing = object : StorageProvider {
+            override val capabilities = StorageCapabilities(rangedRead = true)
+            override suspend fun list(location: StorageLocation) = emptyList<FileEntry>()
+            override suspend fun stat(location: StorageLocation) = entry
+            override suspend fun openRead(location: StorageLocation): ReadHandle = throw StorageException(StorageError.NETWORK, "offline")
+            override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle =
+                throw StorageException(StorageError.NETWORK, "offline")
+        }
+        val blocks = RangedBlocks(failing, entry, 4096)
+        assertThrows(StorageException::class.java) { blocks.readAt(0, ByteArray(16), 0, 16) }
+        assertEquals(StorageError.NETWORK, blocks.transientError?.kind)
+    }
+
+    /** A connection dropped mid-read is no verdict on the file either, so it must not be remembered as "no thumbnail". */
+    @Test fun rangedBlocksRecordsADroppedConnectionAsTransient() {
+        val entry = FileEntry(StorageLocation("nas", "clip.mp4"), "clip.mp4", false, 4096)
+        val dropping = object : StorageProvider {
+            override val capabilities = StorageCapabilities(rangedRead = true)
+            override suspend fun list(location: StorageLocation) = emptyList<FileEntry>()
+            override suspend fun stat(location: StorageLocation) = entry
+            override suspend fun openRead(location: StorageLocation): ReadHandle = openRead(location, 0, null)
+            override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?) =
+                ReadHandle(object : java.io.InputStream() { override fun read(): Int = throw java.io.IOException("connection reset") }, 4096)
+        }
+        val blocks = RangedBlocks(dropping, entry, 4096)
+        assertThrows(java.io.IOException::class.java) { blocks.readAt(0, ByteArray(16), 0, 16) }
+        assertEquals(StorageError.NETWORK, blocks.transientError?.kind)
+        val tiny = RangedBlocks(dropping, entry, 4096, budget = 16)
+        assertThrows(RangedBlocks.OverBudget::class.java) { tiny.readAt(0, ByteArray(16), 0, 16) }
+        assertNull("running out of budget is final for this file", tiny.transientError)
+    }
 }

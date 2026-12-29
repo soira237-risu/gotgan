@@ -9,12 +9,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 /** Section caption above a grouped card, in the grouped-list style used by settings and panels. */
 @Composable
 internal fun SectionLabel(text: String, modifier: Modifier = Modifier) {
-    Text(text, modifier.padding(start = 4.dp, top = 16.dp, bottom = 8.dp), style = MaterialTheme.typography.labelLarge,
+    Text(text, modifier.padding(start = 4.dp, top = 16.dp, bottom = 8.dp).semantics { heading() }, style = MaterialTheme.typography.labelLarge,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
@@ -33,10 +36,10 @@ internal fun GroupDivider() = HorizontalDivider(color = MaterialTheme.colorSchem
 internal fun PillButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, primary: Boolean = false, icon: ImageVector? = null) {
     val content: @Composable RowScope.() -> Unit = {
         icon?.let { Icon(it, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)) }
-        Text(label, maxLines = 1)
+        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
-    if (primary) Button(onClick, modifier.heightIn(min = 48.dp), enabled = enabled, shape = CircleShape, content = content)
-    else FilledTonalButton(onClick, modifier.heightIn(min = 48.dp), enabled = enabled, shape = CircleShape, content = content)
+    if (primary) Button(onClick, capsuleButtonShapes(), modifier.heightIn(min = 48.dp), enabled = enabled, content = content)
+    else FilledTonalButton(onClick, capsuleButtonShapes(), modifier.heightIn(min = 48.dp), enabled = enabled, content = content)
 }
 
 /** Small status capsule; [tone] picks the meaning colour. */

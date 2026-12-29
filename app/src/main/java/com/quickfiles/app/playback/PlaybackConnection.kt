@@ -29,6 +29,8 @@ data class PlaybackState(
 class PlaybackConnection(private val context: Context) {
     val state = MutableStateFlow(PlaybackState())
     val details = MutableStateFlow(PlaybackDetails())
+    /** Embedded artwork JPEG bytes for the currently playing media, if present. */
+    val artwork = MutableStateFlow<ByteArray?>(null)
     internal val sessionState = PlaybackSessionRuntime.state
     val options = PlayerOptions()
     private var applyingTracks = false
@@ -37,6 +39,8 @@ class PlaybackConnection(private val context: Context) {
     /** Releases an idle controller so the playback service is no longer bound once nothing is left to play. */
     private val idleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var idleRelease: Job? = null
+    private var artworkMediaId: String? = null
+    private var artworkJob: Job? = null
     suspend fun connect(): MediaController = withContext(Dispatchers.Main) { lock.withLock {
         idleRelease?.cancel(); idleRelease = null
         controller ?: run {
@@ -88,7 +92,15 @@ class PlaybackConnection(private val context: Context) {
         }
         player.prepare(); player.play()
     }
-    fun toggle() { controller?.let { if (it.playWhenReady) it.pause() else it.play() } }
+    fun toggle() {
+        controller?.let {
+            when {
+                it.playbackState == Player.STATE_ENDED -> { it.seekTo(0); it.play() }
+                it.playWhenReady -> it.pause()
+                else -> it.play()
+            }
+        }
+    }
     fun seekBy(deltaMs: Long) {
         controller?.let { player ->
             val detail = details.value
@@ -104,6 +116,16 @@ class PlaybackConnection(private val context: Context) {
     }
     fun previous() { controller?.takeIf { details.value.previous }?.seekToPreviousMediaItem() }
     fun next() { controller?.takeIf { details.value.next }?.seekToNextMediaItem() }
+    /** Jumps directly to [index] in the active playback queue. */
+    fun playAt(index: Int) {
+        controller?.let { player ->
+            if (index in 0 until player.mediaItemCount) {
+                player.seekToDefaultPosition(index)
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                player.play()
+            }
+        }
+    }
     /** Current position of the connected player, or 0 while nothing is connected. */
     fun position(): Long = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
 
@@ -126,12 +148,44 @@ class PlaybackConnection(private val context: Context) {
         }
 
     private fun updateState(player: Player) {
-        details.value = player.details()
+        val nextDetails = player.details()
+        details.value = nextDetails
+        val ended = player.playbackState == Player.STATE_ENDED
         state.value = state.value.copy(title = player.mediaMetadata.title?.toString().orEmpty(),
-            playing = player.isPlaying, playWhenReady = player.playWhenReady, visible = player.mediaItemCount > 0,
+            playing = player.isPlaying, playWhenReady = player.playWhenReady && !ended, visible = player.mediaItemCount > 0,
             video = player.mediaMetadata.mediaType == MediaMetadata.MEDIA_TYPE_VIDEO,
             error = if (player.playerError == null) null else state.value.error,
             retryable = if (player.playerError == null) false else state.value.retryable)
+        val embedded = player.mediaMetadata.artworkData
+        if (embedded != null && embedded.isNotEmpty()) {
+            artworkMediaId = nextDetails.mediaId
+            artwork.value = embedded
+        } else if (nextDetails.mediaId != artworkMediaId) {
+            artworkMediaId = nextDetails.mediaId
+            artwork.value = null
+            artworkJob?.cancel()
+            val item = player.currentMediaItem
+            val uri = item?.localConfiguration?.uri
+            if (uri != null && nextDetails.mediaId.isNotEmpty() && player.mediaMetadata.mediaType != MediaMetadata.MEDIA_TYPE_VIDEO) {
+                artworkJob = idleScope.launch(Dispatchers.IO) {
+                    val bytes = runCatching {
+                        val loc = StorageDataSource.decodeMediaUri(uri)
+                        if (loc.sourceId == com.quickfiles.app.storage.VAULT_SOURCE) return@runCatching null
+                        val graph = AppGraph.get(context)
+                        val provider = graph.repository.provider(loc.sourceId)
+                        val kept = if (com.quickfiles.app.storage.isDeviceSource(loc.sourceId)) null else graph.repository.offline.copyOf(loc)
+                        val file = when {
+                            kept != null && kept.file.isFile -> kept.file
+                            provider is com.quickfiles.app.storage.FileBackedProvider -> provider.fileForRead(loc)
+                            else -> null
+                        } ?: return@runCatching null
+                        val retriever = android.media.MediaMetadataRetriever()
+                        try { retriever.setDataSource(file.path); retriever.embeddedPicture } finally { retriever.release() }
+                    }.getOrNull()
+                    if (artworkMediaId == nextDetails.mediaId && bytes != null && bytes.isNotEmpty()) artwork.value = bytes
+                }
+            }
+        }
     }
     fun selectTrack(type: Int, groupIndex: Int?, trackIndex: Int = 0) {
         val player = controller ?: return
@@ -201,7 +255,11 @@ class PlaybackConnection(private val context: Context) {
     private suspend fun legacyStop(player: MediaController?) {
         val subtitleIds = options.choices.values.mapNotNull { it.external?.uri?.lastPathSegment }.toSet()
         player?.let {
-            it.currentMediaItem?.let { item -> AppGraph.get(context).dao.save(SavedValue("playback:${item.mediaId}", it.currentPosition.toString())) }
+            it.currentMediaItem?.let { item ->
+                if (!item.mediaId.startsWith("${com.quickfiles.app.storage.VAULT_SOURCE}:")) {
+                    AppGraph.get(context).dao.save(SavedValue("playback:${item.mediaId}", it.currentPosition.toString()))
+                }
+            }
             it.stop(); it.clearMediaItems(); it.setPlaybackSpeed(1f); it.repeatMode = Player.REPEAT_MODE_OFF; it.volume = 1f
             it.trackSelectionParameters = it.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false).build()
         }
@@ -213,6 +271,7 @@ class PlaybackConnection(private val context: Context) {
 
     internal fun onServiceStopped() {
         options.reset()
+        artworkJob?.cancel(); artworkJob = null; artworkMediaId = null; artwork.value = null
         details.value = PlaybackDetails()
         state.value = PlaybackState()
         // Kept a while so a quick "play another" reuses the connection; after that the service may stop.

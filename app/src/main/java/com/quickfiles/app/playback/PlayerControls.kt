@@ -2,6 +2,8 @@ package com.quickfiles.app.playback
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import com.quickfiles.app.ui.rememberMorphShape
 import androidx.compose.foundation.layout.*
 import com.quickfiles.app.ui.icons.Symbols
 import androidx.compose.foundation.shape.CircleShape
@@ -40,15 +42,26 @@ internal object PlayerSymbols {
 
 @Composable
 internal fun PlayerIconButton(icon: ImageVector, label: String, tag: String, modifier: Modifier = Modifier,
-    enabled: Boolean = true, primary: Boolean = false, action: () -> Unit) {
-    // The primary play button is a translucent white glass disc so it never outshines the picture.
+    enabled: Boolean = true, primary: Boolean = false, solidPrimary: Boolean = false, checked: Boolean = false, action: () -> Unit) {
+    // Video uses a translucent white glass disc so it never outshines the picture; music uses a crisp white disc (DESIGN.md).
+    // The primary button changes shape like the Expressive toggle buttons: a rounded square while [checked] (playing),
+    // tighter while pressed.
+    val container = when {
+        primary && solidPrimary -> Color.White
+        primary -> Color.White.copy(alpha = .18f)
+        else -> Color.Transparent
+    }
+    val content = if (primary && solidPrimary) Color(0xFF15110F) else PlayerIvory
+    val interaction = remember { MutableInteractionSource() }
+    val size = if (primary) 64.dp else 48.dp
+    val shape = if (primary) rememberMorphShape(interaction, size, checked) else CircleShape
     FilledIconButton(onClick = action, enabled = enabled,
-        modifier = modifier.size(if (primary) 64.dp else 48.dp).testTag(tag).semantics { contentDescription = label }
-            .then(if (primary) Modifier.border(1.dp, Color.White.copy(alpha = .28f), CircleShape) else Modifier),
-        shape = CircleShape,
+        modifier = modifier.size(size).testTag(tag).semantics { contentDescription = label }
+            .then(if (primary && !solidPrimary) Modifier.border(1.dp, Color.White.copy(alpha = .28f), shape) else Modifier),
+        shape = shape, interactionSource = interaction,
         colors = IconButtonDefaults.filledIconButtonColors(
-            containerColor = if (primary) Color.White.copy(alpha = .18f) else Color.Transparent,
-            contentColor = PlayerIvory,
+            containerColor = container,
+            contentColor = content,
             disabledContainerColor = Color.Transparent, disabledContentColor = Color(0xFF8B8077))) {
         Icon(icon, null, Modifier.size(if (primary) 34.dp else 24.dp))
     }
@@ -80,15 +93,20 @@ internal fun PlayerSeekHint(preview: SeekPreview, modifier: Modifier = Modifier)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun PlayerTimeline(position: Long, detail: PlaybackDetails, preview: SeekPreview?,
+internal fun PlayerTimeline(positionProvider: () -> Long, detail: PlaybackDetails, preview: SeekPreview?,
     onStart: () -> Unit, onCommit: (Long) -> Unit, onSeeking: (Boolean) -> Unit) {
     var dragging by remember(detail.mediaId) { mutableStateOf<Float?>(null) }
     val endSeeking by rememberUpdatedState(onSeeking)
     DisposableEffect(detail.mediaId) { onDispose { endSeeking(false) } }
-    val shown = timelinePosition(preview, dragging, position)
+    // Read the 250ms clock inside PlayerTimeline only, so ticking never recomposes PlayerScreen or AudioStage.
+    val shown = timelinePosition(preview, dragging, positionProvider())
     val timeline: @Composable (Modifier) -> Unit = { modifier ->
-        Slider(value = shown.toFloat().coerceIn(0f, detail.duration.coerceAtLeast(1).toFloat()),
-            valueRange = 0f..detail.duration.coerceAtLeast(1).toFloat(), enabled = detail.seekable && preview == null,
+        // Material3 1.5 offers custom thumb/track only on the SliderState form. Like the value form did internally,
+        // the state follows the shown position on every composition and drags report through onValueChange.
+        val range = 0f..detail.duration.coerceAtLeast(1).toFloat()
+        val sliderState = remember(range) { SliderState(trackRange = range) }
+        sliderState.value = shown.toFloat().coerceIn(range)
+        Slider(state = sliderState, enabled = detail.seekable && preview == null,
             onValueChange = {
                 if (dragging == null) onStart()
                 dragging = it; onSeeking(true)
