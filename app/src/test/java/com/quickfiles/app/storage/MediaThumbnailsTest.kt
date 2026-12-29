@@ -18,8 +18,11 @@ class MediaThumbnailsTest {
         val offsets = mutableListOf<Long>()
         var stats = 0
         override suspend fun stat(location: StorageLocation): FileEntry { stats++; return inner.stat(location) }
+        var failures = 0
         override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle {
-            offsets += offset; return inner.openRead(location, offset, expected)
+            offsets += offset
+            if (failures > 0) { failures--; throw StorageException(StorageError.NETWORK, "offline") }
+            return inner.openRead(location, offset, expected)
         }
     }
 
@@ -37,11 +40,11 @@ class MediaThumbnailsTest {
         val buffer = ByteArray(3000)
         assertEquals(3000, reader.readAt(900, buffer, 0, 3000))
         assertArrayEquals(bytes.copyOfRange(900, 3900), buffer)
-        assertEquals(listOf(0L, 1024L, 2048L, 3072L), provider.offsets)
+        assertEquals(listOf(0L), provider.offsets)
         // The two most recent blocks stay; a read inside them fetches nothing.
         assertEquals(10, reader.readAt(3080, buffer, 5, 10))
         assertArrayEquals(bytes.copyOfRange(3080, 3090), buffer.copyOfRange(5, 15))
-        assertEquals(4, provider.offsets.size)
+        assertEquals(1, provider.offsets.size)
         // The tail block is short; reads stop at the end and past it report end of stream.
         assertEquals(10_000 - 9990, reader.readAt(9990, buffer, 0, 100))
         assertEquals(-1, reader.readAt(10_000, buffer, 0, 1))
@@ -64,10 +67,71 @@ class MediaThumbnailsTest {
         val buffer = ByteArray(1500)
         assertEquals(1500, stream.readNBytes(buffer, 0, 1500))
         assertArrayEquals(bytes.copyOfRange(5000, 6500), buffer)
-        assertEquals(listOf(4096L, 5120L, 6144L), provider.offsets)
+        assertEquals(listOf(4096L), provider.offsets)
         stream.mark(0); assertEquals(bytes[6500].toInt() and 0xff, stream.read()); stream.reset()
         assertArrayEquals(bytes.copyOfRange(6500, 10_000), stream.readBytes())
         assertEquals(-1, stream.read())
+    }
+
+    private fun photo(size: Int): Pair<Counting, FileEntry> {
+        val root = temp.newFolder("server")
+        File(root, "photo.jpg").writeBytes(ByteArray(size) { it.toByte() })
+        // Wrapped, the provider is a plain remote one: ranged reads, no local file.
+        val provider = Counting(LocalStorageProvider(root) { true })
+        return provider to runBlocking { provider.stat(StorageLocation(LOCAL_SOURCE, "photo.jpg")) }
+    }
+
+    /** Reads the stream like an EXIF reader that finds no usable preview, swallowing read errors as ExifInterface does. */
+    private class NoPreview(private val bytes: Int) : (java.io.InputStream, Int) -> android.graphics.Bitmap? {
+        var calls = 0
+        override fun invoke(stream: java.io.InputStream, size: Int): android.graphics.Bitmap? {
+            calls++; try { stream.readNBytes(bytes) } catch (_: IOException) {}; return null
+        }
+    }
+
+    @Test fun aPhotoWithoutUsablePreviewIsProbedOnceAndStillDownloadedWhenAllowed() {
+        val (provider, entry) = photo(200_000)
+        val probe = NoPreview(1000)
+        val thumbnails = MediaThumbnails(temp.newFolder("thumbs"), probe = probe)
+        var originals = 0
+        val original: suspend () -> ContentCache.Lease = { originals++; throw IOException("not in this test") }
+        runBlocking {
+            // A metered network refuses the original twice; the second view does not read the header again.
+            assertNull(thumbnails.image(provider, entry, fullAllowed = { false }, original = original))
+            assertNull(thumbnails.image(provider, entry, fullAllowed = { false }, original = original))
+            assertEquals(listOf(0L), provider.offsets)
+            assertEquals(1, probe.calls)
+            // Once the original is allowed it is fetched, still without probing again.
+            thumbnails.image(provider, entry, fullAllowed = { true }, original = original)
+        }
+        assertEquals(1, originals)
+        assertEquals(listOf(0L), provider.offsets)
+        assertEquals(1, probe.calls)
+    }
+
+    @Test fun aFailedProbeIsNotRemembered() {
+        val (provider, entry) = photo(200_000)
+        val probe = NoPreview(1000)
+        val thumbnails = MediaThumbnails(temp.newFolder("thumbs"), probe = probe)
+        provider.failures = 1
+        runBlocking {
+            assertNull(thumbnails.image(provider, entry, fullAllowed = { false }, original = { throw IOException() }))
+            assertNull(thumbnails.image(provider, entry, fullAllowed = { false }, original = { throw IOException() }))
+        }
+        assertEquals(listOf(0L, 0L), provider.offsets)
+        assertEquals(2, probe.calls)
+    }
+
+    @Test fun aProbeThatRanOutOfBudgetIsRemembered() {
+        val (provider, entry) = photo(700_000)
+        val probe = NoPreview(700_000)
+        val thumbnails = MediaThumbnails(temp.newFolder("thumbs"), probe = probe)
+        runBlocking {
+            assertNull(thumbnails.image(provider, entry, fullAllowed = { false }, original = { throw IOException() }))
+            assertNull(thumbnails.image(provider, entry, fullAllowed = { false }, original = { throw IOException() }))
+        }
+        assertEquals(listOf(0L), provider.offsets)
+        assertEquals(1, probe.calls)
     }
 
     @Test fun embeddedPreviewMustBeSharpAndTheSameShape() {

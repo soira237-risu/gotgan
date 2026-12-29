@@ -61,8 +61,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withPermit
-import java.text.DateFormat
-import java.util.Date
 
 @Composable
 internal fun ToolIcon(icon: ImageVector, label: String, onClick: () -> Unit, enabled: Boolean = true, modifier: Modifier = Modifier) {
@@ -404,6 +402,7 @@ private fun StorageHome(state: ExplorerState, model: ExplorerViewModel, settings
     val places by model.places.collectAsStateWithLifecycle()
     val volumes by model.volumes.collectAsStateWithLifecycle()
     val kept by model.kept.collectAsStateWithLifecycle()
+    val keptBytes by model.offlineBytes.collectAsStateWithLifecycle()
     val vaultItems by model.vault.items.collectAsStateWithLifecycle()
     var details by remember { mutableStateOf<ConnectionProfile?>(null) }
     var volumeDetails by remember { mutableStateOf<String?>(null) }
@@ -417,7 +416,7 @@ private fun StorageHome(state: ExplorerState, model: ExplorerViewModel, settings
             LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize().testTag("storage-home"), contentPadding = PaddingValues(start = edge, end = edge, top = 4.dp, bottom = bottomInset), horizontalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp), verticalArrangement = Arrangement.spacedBy(GRID_SPACING_DP.dp)) {
                 item(span = { GridItemSpan(maxLineSpan) }) { sectionTitle("저장소") }
                 val sources = listOf(PlaceItem("phone", "휴대폰 저장소", "다운로드 · 사진 · 문서", StorageLocation(LOCAL_SOURCE))) + volumes.map(::volumePlace) + state.profiles.map { PlaceItem(it.id, it.name, it.protocol.label, StorageLocation(it.id), it) } +
-                    (if (kept.isEmpty()) emptyList() else listOf(PlaceItem(OFFLINE_SOURCE, "기기에 보관한 파일", "${kept.size}개 · ${formatBytes(kept.values.sumOf { it.file.length() })} · 연결 없이 열기", StorageLocation(OFFLINE_SOURCE)))) +
+                    (if (kept.isEmpty()) emptyList() else listOf(PlaceItem(OFFLINE_SOURCE, "기기에 보관한 파일", "${kept.size}개 · ${formatBytes(keptBytes)} · 연결 없이 열기", StorageLocation(OFFLINE_SOURCE)))) +
                     PlaceItem(VAULT_SOURCE, "잠금 보관함", vaultItems?.let { "${it.size}개 · 열림 · 앱을 떠나면 잠깁니다" } ?: "지문이나 화면 잠금으로 열기", StorageLocation(VAULT_SOURCE))
                 items(sources, key = { it.id }) { place -> PlaceCell(place, settings.grid, { model.navigate(place.location!!) }, { place.profile?.let { details = it }; place.volume?.let { volumeDetails = it.sourceId } }, listDensity = settings.listDensity) }
                 item { PlaceCell(PlaceItem("add", "저장소 추가", "WebDAV · SMB · SFTP", null), settings.grid,
@@ -708,7 +707,7 @@ private fun FileCell(entry: FileEntry, selected: Boolean, model: ExplorerViewMod
         val configuration = androidx.compose.ui.platform.LocalConfiguration.current
         val detail = remember(entry, relativeRoot, configuration, kept) {
             if (relativeRoot != null) entry.location.path.removePrefix(relativeRoot).trimStart('/')
-            else listOfNotNull(if (kept) "기기에 보관됨" else null, if (entry.isDirectory) "폴더" else entry.size?.let(::formatBytes), entry.modified?.let { DateFormat.getDateInstance(DateFormat.SHORT).format(Date(it)) }).joinToString(" · ")
+            else listOfNotNull(if (kept) "기기에 보관됨" else null, if (entry.isDirectory) "폴더" else entry.size?.let(::formatBytes), entry.modified?.let(UiDateFormats::formatShortDate)).joinToString(" · ")
         }
         Text(if (grid) entry.accessError ?: detail else detail, modifier = detailSlot, style = MaterialTheme.typography.bodySmall, color = if (grid && entry.accessError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (!grid) entry.accessError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 2) }

@@ -278,7 +278,8 @@ class OperationEngine(
                     ConflictPolicy.MERGE -> if (!conflict.isDirectory || !sourceEntry.isDirectory) return false
                 }
             }
-            item = TaskItem(id, task, source.encode(), destination.encode(), destination.parent()!!.child(".fileexplorer-$id.part").encode(), sourceEntry.revision.encode(), targetRevision = dest.find(destination)?.revision?.encode().orEmpty())
+            // The conflict look already tells what is there; a new name was just found free, so it has no version to keep.
+            item = TaskItem(id, task, source.encode(), destination.encode(), destination.parent()!!.child(".fileexplorer-$id.part").encode(), sourceEntry.revision.encode(), targetRevision = conflict?.takeIf { destination == requested }?.revision?.encode().orEmpty())
             dao.item(item)
         }
         val revision = decodeRevision(item.revision)
@@ -523,9 +524,9 @@ class OperationEngine(
         return record
     }
 
-    private suspend fun journalledTrashInside(location: StorageLocation): Boolean = dao.trashItems().first().any {
-        it.state != "RESTORED" && it.source == location.sourceId && it.directory.startsWith(location.path + "/")
-    }
+    private suspend fun journalledTrashInside(location: StorageLocation): Boolean =
+        // "dir/".."dir0" is exactly the same set as directory.startsWith("$location.path/"), including an empty path.
+        dao.hasActiveTrashUnder(location.sourceId, location.path + "/", location.path + "0")
 
     private suspend fun verifyCopiedTree(task: String, source: StorageLocation, destination: StorageLocation, staged: List<TaskItem>) =
         verifyCopiedTree(task, source, destination, staged.associateBy { it.id }, staged.groupingBy { decodeLocation(it.source).parent() }.eachCount())
@@ -607,10 +608,25 @@ class OperationEngine(
     }
     private suspend fun deleteTree(w: WritableStorageProvider, location: StorageLocation) {
         coroutineContext.ensureActive()
-        val entry = w.stat(location)
+        deleteEntry(w, w.stat(location))
+    }
+
+    private suspend fun deleteEntry(w: WritableStorageProvider, entry: FileEntry) {
+        coroutineContext.ensureActive()
         // A link to a folder is deleted as a link; walking into it would delete the target's files.
-        if (entry.isDirectory && !entry.isLink) for (child in w.list(location)) deleteTree(w, child.location)
-        w.delete(location, w.stat(location).revision)
+        if (entry.isDirectory && !entry.isLink) {
+            // WebDAV removes a folder and its contents together in one request; the children must not be listed first.
+            if (w.deletesRecursively) {
+                w.delete(entry.location, entry.revision)
+                return
+            }
+            val children = w.list(entry.location)
+            // Some listings (a broken link) carry no usable version, so read it before deleting.
+            for (child in children) deleteEntry(w, if (child.accessError != null) w.stat(child.location) else child)
+            // Removing children changes the folder timestamp, so its own delete needs the fresh version.
+            val revision = if (children.isEmpty()) entry.revision else w.stat(entry.location).revision
+            w.delete(entry.location, revision)
+        } else w.delete(entry.location, entry.revision)
     }
 
     private suspend fun saveText(task: String, data: JSONObject, destination: StorageLocation) {
@@ -686,23 +702,17 @@ class OperationEngine(
                 dao.item(stageRecord.copy(phase = "STAGING"))
                 var count = 0; var inputBytes = 0L
                 val paths = HashSet<String>()
-                ZipArchiveOutputStream(object : java.io.FilterOutputStream(file.outputStream()) {
-                    override fun write(b: ByteArray, off: Int, len: Int) {
-                        if (file.length() + len > ArchiveSafety.MAX_OUTPUT || root.usableSpace < len + 16L * 1024 * 1024) throw StorageException(StorageError.NO_SPACE, "ZIP 임시 저장 공간이 부족하거나 20GiB를 초과했습니다.")
-                        out.write(b, off, len)
-                    }
-                    override fun write(b: Int) { out.write(b) }
-                }).use { zip ->
-                    suspend fun add(location: StorageLocation, name: String) {
+                val buffer = ByteArray(128 * 1024)
+                ZipArchiveOutputStream(GuardedZipOutputStream(file.outputStream(), { root.usableSpace })).use { zip ->
+                    suspend fun add(p: StorageProvider, location: StorageLocation, listed: FileEntry, name: String) {
                         coroutineContext.ensureActive()
                         require(++count <= ArchiveSafety.MAX_ENTRIES) { "ZIP 항목은 10만 개까지 지원합니다." }
                         require(paths.add(ArchiveSafety.path(name))) { "중복 파일 이름이 있습니다." }
-                        val p = provider(location.sourceId); val entry = p.stat(location)
+                        val entry = if (listed.accessError != null) p.stat(location) else listed
                         val record = ZipArchiveEntry(name + if (entry.isDirectory) "/" else "").apply { entry.modified?.let { time = it } }
                         zip.putArchiveEntry(record)
                         if (!entry.isDirectory) {
                             p.openRead(location, 0, entry.revision).use { handle ->
-                                val buffer = ByteArray(128 * 1024)
                                 while (true) {
                                     coroutineContext.ensureActive(); val n = handle.stream.read(buffer); if (n < 0) break
                                     inputBytes += n; require(inputBytes <= ArchiveSafety.MAX_OUTPUT) { "ZIP 작업 입력이 20GiB를 초과합니다." }; zip.write(buffer, 0, n)
@@ -712,9 +722,12 @@ class OperationEngine(
                         }
                         zip.closeArchiveEntry()
                         // Folder links inside a selected folder are not followed, so a link back up the tree cannot loop.
-                        if (entry.isDirectory) for (child in p.list(location).filterNot { isManagedName(it.name) || it.isLinkedDirectory }) add(child.location, "$name/${child.name}")
+                        if (entry.isDirectory) for (child in p.list(location).filterNot { isManagedName(it.name) || it.isLinkedDirectory }) add(p, child.location, child, "$name/${child.name}")
                     }
-                    for (source in sources) add(source, source.path.substringAfterLast('/'))
+                    for (source in sources) {
+                        val p = provider(source.sourceId)
+                        add(p, source, p.stat(source), source.path.substringAfterLast('/'))
+                    }
                     zip.finish()
                 }
                 dao.item(stageRecord.copy(phase = "VERIFIED"))
@@ -732,7 +745,7 @@ class OperationEngine(
         val snapshot = dao.item(snapshotId)
         if (snapshot != null && !decodeRevision(snapshot.revision).matches(entry.revision)) throw StorageException(StorageError.CONFLICT, "압축파일이 변경되었습니다. 기존 출력은 보존했습니다.")
         if (snapshot == null) dao.item(TaskItem(snapshotId, task, source.encode(), destination.encode(), "", entry.revision.encode()))
-        val names = (0 until selected.length()).map { ArchiveSafety.path(selected.getString(it)) }.toSet()
+        val names = HashSet<String>(selected.length() * 2).apply { for (i in 0 until selected.length()) add(ArchiveSafety.path(selected.getString(i))) }
         ArchiveDocument.open(requireNotNull(openChannel).invoke(p, entry), com.quickfiles.app.viewer.ArchiveFormat.detect(entry.name) ?: com.quickfiles.app.viewer.ArchiveFormat.Zip).use { archive ->
             createFolder(task, destination)
             val folders = hashSetOf("")
@@ -747,7 +760,7 @@ class OperationEngine(
             for (item in archive.entries) {
                 coroutineContext.ensureActive()
                 val path = ArchiveSafety.path(item.name)
-                if (names.none { path == it || path.startsWith("$it/") }) continue
+                if (!isSelectedArchivePath(path, names)) continue
                 if (item.isDirectory) { parents(path); continue }
                 parents(path.substringBeforeLast('/', ""))
                 val target = StorageLocation(destination.sourceId, destination.path + "/" + path)
@@ -773,20 +786,43 @@ class OperationEngine(
     companion object {
         private const val HELD = "held:"
         private const val PAUSED_BY_USER = "일시정지됨"
-        private val managedName = Regex("\\.fileexplorer-(?:trash-)?[a-f0-9-]{36}(?:\\.part)?")
-        fun isManagedName(name: String) = managedName.matches(name)
+        private const val MANAGED_PREFIX = ".fileexplorer-"
+        fun isManagedName(name: String): Boolean {
+            if (name.length < 50 || !name.startsWith(MANAGED_PREFIX)) return false
+            var i = MANAGED_PREFIX.length
+            if (name.startsWith("trash-", startIndex = i)) i += 6
+            val rem = name.length - i
+            if (rem != 36 && rem != 41) return false
+            if (rem == 41 && !name.endsWith(".part")) return false
+            val end = i + 36
+            for (k in i until end) {
+                val c = name[k]
+                if (!(c in 'a'..'f' || c in '0'..'9' || c == '-')) return false
+            }
+            return true
+        }
         fun requireDestination(source: StorageLocation, destination: StorageLocation) {
             require(source.path.isNotEmpty()) { "저장소 루트는 복사하거나 이동할 수 없습니다." }
             require(source.sourceId != destination.sourceId || !(destination.path == source.path || destination.path.startsWith(source.path + "/"))) { "원본 폴더 안으로 복사하거나 이동할 수 없습니다." }
         }
+        private const val NAME_PROBES = 3
         suspend fun uniqueName(provider: StorageProvider, requested: StorageLocation): StorageLocation {
             val name = requested.path.substringAfterLast('/')
+            val parent = requested.parent()!!
             val entry = provider.stat(requested)
             val stem = if (!entry.isDirectory && name.contains('.')) name.substringBeforeLast('.') else name
             val extension = if (!entry.isDirectory && name.contains('.')) "." + name.substringAfterLast('.') else ""
+            // The first few names are usually free, and a look each costs less than listing a huge folder.
+            // Past them one listing replaces up to 10,000 lookups; a folder that cannot be listed keeps being probed.
+            var taken: Set<String>? = null
             for (i in 1..10000) {
-                val location = requested.parent()!!.child("$stem ($i)$extension")
-                if (provider.find(location) == null) return location
+                if (i == NAME_PROBES + 1) taken = try {
+                    provider.list(parent).mapTo(HashSet()) { it.name.lowercase(java.util.Locale.ROOT) }
+                } catch (e: StorageException) { if (e.kind == StorageError.ACCESS) null else throw e }
+                val candidate = "$stem ($i)$extension"
+                val location = parent.child(candidate)
+                val free = taken?.let { candidate.lowercase(java.util.Locale.ROOT) !in it } ?: (provider.find(location) == null)
+                if (free) return location
             }
             throw StorageException(StorageError.CONFLICT, "사용 가능한 이름을 찾지 못했습니다.")
         }
@@ -801,4 +837,58 @@ class OperationEngine(
         private fun stableId(task: String, value: String) = UUID.nameUUIDFromBytes("$task:$value".toByteArray()).toString()
         private fun ByteArray.toHex() = joinToString("") { "%02x".format(it) }
     }
+}
+
+/**
+ * Buffered ZIP output that keeps the 20 GiB cap and the 16 MiB free-space reserve without a syscall per write.
+ * A running byte count replaces file.length(), and [SpaceGuard] asks statfs about once per 8 MiB instead of per write.
+ */
+internal class GuardedZipOutputStream(
+    raw: java.io.OutputStream,
+    usableSpace: () -> Long,
+    private val maxOutput: Long = ArchiveSafety.MAX_OUTPUT,
+    private val reserve: Long = 16L * 1024 * 1024,
+) : java.io.OutputStream() {
+    private val out = java.io.BufferedOutputStream(raw, BUFFER_SIZE)
+    // The folder argument is unused because the guard asks through usableSpace; subtracting the reserve keeps the 16 MiB floor.
+    private val space = SpaceGuard(java.io.File(".")) { usableSpace() - reserve }
+    private var written = 0L
+
+    private fun guard(len: Int) {
+        if (len < 0) throw IndexOutOfBoundsException("length is negative: $len")
+        if (written + len > maxOutput) throw StorageException(StorageError.NO_SPACE, "ZIP 임시 저장 공간이 부족하거나 20GiB를 초과했습니다.")
+        try { space.take(len) } catch (e: StorageException) {
+            if (e.kind == StorageError.NO_SPACE) throw StorageException(StorageError.NO_SPACE, "ZIP 임시 저장 공간이 부족하거나 20GiB를 초과했습니다.")
+            throw e
+        }
+        written += len
+    }
+
+    override fun write(b: Int) {
+        guard(1)
+        out.write(b)
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (off < 0 || len < 0 || off > b.size - len) throw IndexOutOfBoundsException()
+        guard(len)
+        out.write(b, off, len)
+    }
+
+    override fun flush() = out.flush()
+    override fun close() { out.close() }
+
+    companion object { const val BUFFER_SIZE = 256 * 1024 }
+}
+
+/** True when [path] is one of [selected] or inside one selected folder, matching exact path segments only. */
+internal fun isSelectedArchivePath(path: String, selected: Set<String>): Boolean {
+    if (selected.isEmpty()) return false
+    if (path in selected) return true
+    var slash = path.indexOf('/')
+    while (slash >= 0) {
+        if (path.substring(0, slash) in selected) return true
+        slash = path.indexOf('/', slash + 1)
+    }
+    return false
 }

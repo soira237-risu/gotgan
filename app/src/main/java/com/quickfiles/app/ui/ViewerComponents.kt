@@ -171,16 +171,26 @@ internal fun PdfDocumentView(preview: PreviewState, model: ExplorerViewModel) {
     val dark = LocalThemeExtras.current.dark
     var tone by rememberSaveable(dark) { mutableStateOf(if (dark) PageTone.DIM else PageTone.ORIGINAL) }
     LaunchedEffect(preview.entry.id) {
-        val saved = model.graph.dao.saved("pdf:${preview.entry.id}")?.value?.toIntOrNull() ?: 0
-        if (pdf.pages > 0) list.scrollToItem(saved.coerceIn(0, pdf.pages - 1))
-        snapshotFlow { list.firstVisibleItemIndex }.distinctUntilChanged().collect { index -> model.graph.dao.save(SavedValue("pdf:${preview.entry.id}", index.toString())) }
+        val key = "pdf:${preview.entry.id}"
+        val saved = model.graph.dao.saved(key)?.value?.toIntOrNull()
+        if (saved != null && pdf.pages > 0) list.scrollToItem(saved.coerceIn(0, pdf.pages - 1))
+        persistPdfPages(snapshotFlow { list.firstVisibleItemIndex }, initialSaved = saved) { index ->
+            model.graph.dao.save(SavedValue(key, index.toString()))
+        }
     }
     // Toolbar: page jump, zoom and page tone as capsules, matching the other viewers.
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(page, { page = it.filter(Char::isDigit) }, label = { Text("${currentPage} / ${pdf.pages}") }, singleLine = true, shape = CircleShape,
             modifier = Modifier.width(112.dp).testTag("pdf-page-input").semantics { contentDescription = "이동할 PDF 페이지" })
-        PillButton("이동", { scope.launch { list.animateScrollToItem(((page.toIntOrNull() ?: 1) - 1).coerceIn(0, (pdf.pages - 1).coerceAtLeast(0))) } })
+        PillButton("이동", {
+            val target = ((page.toIntOrNull() ?: 1) - 1).coerceIn(0, (pdf.pages - 1).coerceAtLeast(0))
+            scope.launch {
+                // A distant jump scrolls straight to the page instead of composing every page in between.
+                if (kotlin.math.abs(target - list.firstVisibleItemIndex) > 3) list.scrollToItem(target)
+                else list.animateScrollToItem(target)
+            }
+        })
         GlassIconButton(Symbols.ZoomOut, "PDF 축소", { scale = (scale - 0.25f).coerceAtLeast(1f) }, enabled = scale > 1f)
         GlassIconButton(Symbols.ZoomIn, "PDF 확대", { scale = (scale + 0.25f).coerceAtMost(3f) }, enabled = scale < 3f)
         PillButton(tone.label, { tone = PageTone.entries[(tone.ordinal + 1) % PageTone.entries.size] },

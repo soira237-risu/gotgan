@@ -30,7 +30,9 @@ import kotlin.coroutines.coroutineContext
  * Remote photos use the preview the camera embedded in the first few hundred KiB when it is sharp enough,
  * and download the original only once, when allowed, to make a thumbnail that is kept afterwards.
  */
-class MediaThumbnails(private val root: File, private val maximum: Long = 64 * MIB) {
+class MediaThumbnails(private val root: File, private val maximum: Long = 64 * MIB,
+    /** Reads a remote photo's embedded preview from the start of the file; tests replace the EXIF reader. */
+    private val probe: ((InputStream, Int) -> Bitmap?)? = null) {
     /** Full-resolution photo decodes at once; each can briefly hold tens of MB. */
     private val decodes = Semaphore(3)
     /** Thrown when a policy, not the file, kept a thumbnail from being made; nothing is remembered as a miss. */
@@ -56,9 +58,15 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
                     ?: decodes.withPermit { decodeFile(file, size) }
             } else {
                 val length = entry.size
-                val preview = if (provider.capabilities.rangedRead && length != null && FileFormats.extension(entry.name) in EXIF_PREVIEW)
-                    RangedStream(RangedBlocks(provider, entry, length, budget = EXIF_BUDGET, block = 64 * 1024L, kept = 4), length).use { stream -> embedded({ ExifInterface(stream) }, size) }
-                else null
+                // A version already probed without a usable preview goes straight to the download decision on later views.
+                val noPreview = File(root, "${key(entry, size)}.noexif")
+                val preview = if (provider.capabilities.rangedRead && length != null && FileFormats.extension(entry.name) in EXIF_PREVIEW && !noPreview.exists()) {
+                    val stream = RangedStream(RangedBlocks(provider, entry, length, budget = EXIF_BUDGET, block = 64 * 1024L, kept = 4), length)
+                    stream.use { (probe ?: { s, n -> embedded({ ExifInterface(s) }, n) })(it, size) }.also { found ->
+                        // Only a probe whose reads all answered says something about the file; a failed read or a cancel may not.
+                        if (found == null && stream.failure == null) { coroutineContext.ensureActive(); runCatching { noPreview.createNewFile() } }
+                    }
+                } else null
                 preview ?: run {
                     if (!fullAllowed(length)) throw Skipped()
                     original().use { lease -> decodes.withPermit { decodeFile(lease.file, size) } }
@@ -215,7 +223,20 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
         }
         /** The file name, without extension, under which [entry]'s thumbnail of [size] is kept; a new version gets a new name. */
         internal fun key(entry: FileEntry, size: Int) = hash("${entry.id}:${entry.size}:${entry.modified}:${entry.etag}:$size")
-        private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+        private val sha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+        private const val HEX = "0123456789abcdef"
+        private fun hash(value: String): String {
+            val md = sha256.get()!!
+            md.reset()
+            val bytes = md.digest(value.toByteArray(Charsets.UTF_8))
+            val chars = CharArray(bytes.size * 2)
+            for (i in bytes.indices) {
+                val b = bytes[i].toInt() and 0xff
+                chars[i * 2] = HEX[b ushr 4]
+                chars[i * 2 + 1] = HEX[b and 0x0f]
+            }
+            return String(chars)
+        }
 
         fun decodeScaled(bytes: ByteArray, size: Int): Bitmap? {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -237,10 +258,13 @@ class MediaThumbnails(private val root: File, private val maximum: Long = 64 * M
 internal class RangedStream(private val blocks: RangedBlocks, private val length: Long) : InputStream() {
     private var position = 0L
     private var mark = 0L
-    override fun read(): Int { val one = ByteArray(1); return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xff }
+    /** A read error other than the budget running out; EXIF readers swallow it, so it is kept here. */
+    var failure: Exception? = null; private set
+    private val one = ByteArray(1)
+    override fun read(): Int = if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xff
     override fun read(b: ByteArray, off: Int, len: Int): Int {
         if (len == 0) return 0
-        val n = blocks.readAt(position, b, off, len)
+        val n = try { blocks.readAt(position, b, off, len) } catch (e: Exception) { if (e !is RangedBlocks.OverBudget) failure = e; throw e }
         if (n > 0) position += n
         return n
     }
@@ -266,10 +290,13 @@ internal class RangedMediaSource(provider: StorageProvider, entry: FileEntry, pr
  */
 internal class RangedBlocks(private val provider: StorageProvider, private val entry: FileEntry, private val length: Long,
     private val budget: Long = MediaThumbnails.REMOTE_BUDGET, private val block: Long = 256 * 1024L, private val kept: Int = 8) {
+    class OverBudget : IOException("thumbnail read budget exceeded")
     private val blocks = LinkedHashMap<Long, ByteArray>(kept, .75f, true)
+    private var active: ReadHandle? = null
+    private var activePos = 0L
     var fetched = 0L; private set
 
-    fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+    @Synchronized fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         if (position < 0 || position >= length) return -1
         var copied = 0
         while (copied < size && position + copied < length) {
@@ -287,13 +314,57 @@ internal class RangedBlocks(private val provider: StorageProvider, private val e
 
     private fun block(start: Long): ByteArray = blocks[start] ?: run {
         val want = minOf(block, length - start).toInt()
-        if (fetched + want > budget) throw IOException("thumbnail read budget exceeded")
-        val bytes = runBlocking { provider.openRead(entry.location, start, entry.revision).use { it.stream.readAtMost(want) } }
+        if (fetched + want > budget) { closeActive(); throw OverBudget() }
+        val bytes = fetch(start, want)
         fetched += bytes.size
         blocks[start] = bytes
         if (blocks.size > kept) blocks.remove(blocks.keys.first())
         bytes
     }
 
-    fun close() { blocks.clear() }
+    /** Reads the block from the open forward handle when it sits exactly at [start], else reopens a ranged read. */
+    private fun fetch(start: Long, want: Int): ByteArray {
+        val handle = active
+        if (handle != null) {
+            if (activePos == start) {
+                try {
+                    val bytes = runBlocking { handle.stream.readAtMost(want) }
+                    if (bytes.size == want || start + bytes.size >= length) {
+                        advance(start + bytes.size)
+                        return bytes
+                    }
+                } catch (_: IOException) {
+                    // The reused connection dropped mid-block; reopen below at the exact block offset.
+                } catch (e: Throwable) {
+                    closeActive()
+                    throw e
+                }
+            }
+            closeActive()
+        }
+        val opened = runBlocking { provider.openRead(entry.location, start, entry.revision) }
+        val bytes = try {
+            runBlocking { opened.stream.readAtMost(want) }
+        } catch (e: Throwable) {
+            runCatching { opened.close() }
+            throw e
+        }
+        active = opened
+        advance(start + bytes.size)
+        return bytes
+    }
+
+    private fun advance(position: Long) {
+        activePos = position
+        if (activePos >= length) closeActive()
+    }
+
+    private fun closeActive() {
+        val handle = active ?: return
+        active = null
+        activePos = 0L
+        runCatching { handle.close() }
+    }
+
+    @Synchronized fun close() { closeActive(); blocks.clear() }
 }
