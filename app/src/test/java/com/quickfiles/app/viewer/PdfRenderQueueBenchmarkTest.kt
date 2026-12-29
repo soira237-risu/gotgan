@@ -245,4 +245,19 @@ class PdfRenderQueueBenchmarkTest {
         queue.close()
         scope.cancel()
     }
+
+    /** A waiter handed the permit while it is still registering must not be resumed twice, which lost the permit for good. */
+    @Test
+    fun rapidHandoffsNeverResumeAWaiterTwice() = runBlocking {
+        val queue = PdfRenderQueue()
+        withTimeout(30_000) {
+            withContext(Dispatchers.IO) {
+                // Two at a time: with more, a new waiter stands behind others and is never handed the permit that early.
+                (0 until 2).map { worker ->
+                    launch { repeat(300_000) { queue.render(cached = { null }, store = {}) { worker } } }
+                }.joinAll()
+            }
+        }
+        queue.close()
+    }
 }

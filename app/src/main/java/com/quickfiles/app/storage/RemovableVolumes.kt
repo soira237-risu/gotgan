@@ -9,6 +9,7 @@ import android.os.Environment
 import android.os.storage.StorageManager
 import android.os.storage.StorageVolume
 import android.provider.Settings
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -51,12 +52,14 @@ class RemovableVolumes(context: Context, private val scope: CoroutineScope? = nu
     val volumes: StateFlow<List<RemovableVolume>> = mutable.asStateFlow()
     private val providers = HashMap<String, Pair<File, LocalStorageProvider>>()
     private val refreshRequests = Channel<Unit>(Channel.CONFLATED)
+    private val loaded = CompletableDeferred<Unit>()
 
     init {
         val manager = manager
+        if (manager == null) loaded.complete(Unit)
         if (manager != null) {
             if (scope != null) {
-                scope.launch(Dispatchers.IO) { for (ignored in refreshRequests) refresh() }
+                scope.launch(Dispatchers.IO) { for (ignored in refreshRequests) try { refresh() } finally { loaded.complete(Unit) } }
             }
             refreshAsync()
             manager.registerStorageVolumeCallback(app.mainExecutor, object : StorageManager.StorageVolumeCallback() {
@@ -75,9 +78,12 @@ class RemovableVolumes(context: Context, private val scope: CoroutineScope? = nu
     /** Requests a refresh without blocking the caller; coalesces bursts into one pending IO scan. */
     fun refreshAsync() {
         val scope = scope
-        if (scope == null) { refresh(); return }
+        if (scope == null) { try { refresh() } finally { loaded.complete(Unit) }; return }
         refreshRequests.trySend(Unit)
     }
+
+    /** Suspends until the volumes mounted at start have been read once; [volume] and [provider] know none before that. */
+    suspend fun ensureLoaded() = loaded.await()
 
     /** Re-reads mounted volumes; free space is refreshed too, so call it after transfers or on resume. */
     fun refresh() {

@@ -18,7 +18,7 @@ import kotlin.coroutines.coroutineContext
  * @param kept the copy of a server file the user keeps on the phone, if any. It is used instead of the network when it
  *   is still the server's version, or when the server cannot be reached at all.
  */
-class ContentCache(private val root: File, private val kept: (StorageLocation) -> KeptFile? = { null }, private val capacity: suspend () -> Long) {
+class ContentCache(private val root: File, private val kept: suspend (StorageLocation) -> KeptFile? = { null }, private val capacity: suspend () -> Long) {
     /** A kept copy that may stand in for the server file: current, or the server is unreachable. */
     private suspend fun keptCopy(provider: StorageProvider, location: StorageLocation): File? {
         val copy = kept(location)?.takeIf { it.file.isFile } ?: return null
@@ -256,7 +256,7 @@ class ContentCache(private val root: File, private val kept: (StorageLocation) -
         object : SeekableByteChannel {
             private val lifetime = Job()
             private var offset = 0L
-            private var opened = true
+            @Volatile private var opened = true
             private var fallback: SeekableByteChannel? = null
             /** The block the last read landed in, so the many small reads inside one block skip the cache lookup and file open. */
             private var currentStart = -1L

@@ -40,6 +40,9 @@ class SelectionFastPathTest {
             .set(vm, flow as StateFlow<ExplorerState>)
         ExplorerViewModel::class.java.getDeclaredField("settings").apply { isAccessible = true }
             .set(vm, MutableStateFlow(settings))
+        // allocateInstance skips field initializers, so the filtered-list cache is supplied too.
+        ExplorerViewModel::class.java.getDeclaredField("visibleCache").apply { isAccessible = true }
+            .set(vm, VisibleEntriesCache())
         return VmHandle(vm, flow)
     }
 

@@ -30,8 +30,12 @@ class StorageRepository(context: Context, private val additionalProvider: (suspe
         if (id == INBOX_SOURCE) return inbox.provider
         if (id == OFFLINE_SOURCE) return offline.provider
         if (id == VAULT_SOURCE) return vault.provider
-        if (isVolumeSource(id)) return volumes.provider(id)
-            ?: throw StorageException(StorageError.NOT_FOUND, "이동식 저장소가 연결되어 있지 않습니다. USB를 다시 연결해 주세요.")
+        if (isVolumeSource(id)) {
+            // Right after a cold start the first scan may still be running; a mounted drive must not look unplugged.
+            volumes.ensureLoaded()
+            return volumes.provider(id)
+                ?: throw StorageException(StorageError.NOT_FOUND, "이동식 저장소가 연결되어 있지 않습니다. USB를 다시 연결해 주세요.")
+        }
         val profile = connections.profiles.first().firstOrNull { it.id == id }
             ?: throw StorageException(StorageError.NOT_FOUND, "저장소 연결을 찾을 수 없습니다.")
         // SMB and SFTP keep a logged-in session, so one provider per saved profile version is reused. WebDAV is reused too:

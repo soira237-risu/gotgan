@@ -98,13 +98,6 @@ fun rememberBackdrop(fill: Color): Backdrop {
 
 val LocalBackdrop = staticCompositionLocalOf<Backdrop?> { null }
 
-/**
- * Records this content into [backdrop]; it still draws normally.
- * The frame is bumped without observing it, and the source is its own layer so it re-records only
- * when its content changes. Otherwise this draw invalidates itself, or a glass sampler invalidated
- * by [Backdrop.frame] re-records the shared parent and re-runs this draw; either way the window
- * draws on every vsync while nothing moves.
- */
 /** Backdrop blur needs `RenderEffect`, which exists only on API 31+. Older versions draw the tint alone. */
 internal fun supportsBackdropBlur(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
     sdkInt >= Build.VERSION_CODES.S
@@ -139,6 +132,13 @@ internal class BlurEffectCache<T : Any>(private val create: (Float) -> T) {
     private fun same(a: Float, b: Float): Boolean = a == b || (a.isNaN() && b.isNaN())
 }
 
+/**
+ * Records this content into [backdrop]; it still draws normally.
+ * The frame is bumped without observing it, and the source is its own layer so it re-records only
+ * when its content changes. Otherwise this draw invalidates itself, or a glass sampler invalidated
+ * by [Backdrop.frame] re-records the shared parent and re-runs this draw; either way the window
+ * draws on every vsync while nothing moves.
+ */
 fun Modifier.backdropSource(backdrop: Backdrop): Modifier {
     // On API < 31 no glass reads the recorded layer, so skip the full-screen offscreen recording entirely.
     if (!supportsBackdropBlur()) return this

@@ -201,7 +201,20 @@ class ContentCacheStreamReuseTest {
         assertEquals(0, smallProvider.liveHandles)
     }
 
+    /** Leaving a viewer while a block is still arriving must close that stream too, or its connection leaks. */
+    @Test fun closingWhileABlockIsLoadingReleasesTheHandle() = runBlocking {
+        val provider = Provider(pattern((4 * mega).toInt()))
+        val cache = ContentCache(temp.newFolder()) { 32 * mega }
+        val channel = cache.channel(provider, provider.stat(StorageLocation("nas", "leave.pdf")))
+        provider.onRead = { absolute -> if (absolute == mega) channel.close() }
+        runCatching { channel.read(ByteBuffer.allocate(4096)) }
+        assertTrue("the first block must have been requested", provider.openOffsets.isNotEmpty())
+        assertEquals("handle leaked after close", 0, provider.liveHandles)
+    }
+
     private class Provider(val bytes: ByteArray) : StorageProvider {
+        /** Called with the stream's absolute position after each read. */
+        var onRead: (Long) -> Unit = {}
         var version = 1L
         var noRange = false
         val openOffsets = mutableListOf<Long>()
@@ -263,6 +276,7 @@ class ContentCacheStreamReuseTest {
                     if (n > 0) {
                         absolute += n
                         synchronized(this@Provider) { totalBytesRead += n }
+                        onRead(absolute)
                     }
                     return n
                 }

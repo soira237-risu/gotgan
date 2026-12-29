@@ -10,13 +10,19 @@ import java.util.TimeZone
  *
  * The cache lives in a [ThreadLocal] because [DateFormat] is not thread-safe. Each holder checks the
  * current default locale and time zone before formatting and rebuilds its formatters when either changes,
- * so a locale or time-zone switch mid-session is picked up immediately. A single [Date] instance per
+ * so a locale or time-zone switch mid-session is picked up immediately. The 12/24-hour setting is read only when a
+ * formatter is built, so [invalidate] must be called when it may have changed. A single [Date] instance per
  * thread is reused as the formatter input.
  */
 internal object UiDateFormats {
     private const val SHORT_DATE = 0
     private const val SHORT_DATE_TIME = 1
     private const val DEFAULT_DATE_TIME = 2
+
+    @Volatile private var generation = 0
+
+    /** Drops every thread's formatters; the activity calls it on resume, after the user may have changed 12/24-hour time. */
+    fun invalidate() { synchronized(this) { generation++ } }
 
     private val holders = ThreadLocal.withInitial { Holder() }
 
@@ -30,6 +36,7 @@ internal object UiDateFormats {
     fun formatDefaultDateTime(millis: Long): String = holders.get().format(millis, DEFAULT_DATE_TIME)
 
     private class Holder {
+        private var builtFor = -1
         private var locale: Locale? = null
         private var timeZoneId: String? = null
         private var timeZoneRules: TimeZone? = null
@@ -39,10 +46,12 @@ internal object UiDateFormats {
         private val date = Date()
 
         fun format(millis: Long, kind: Int): String {
-            val currentLocale = Locale.getDefault()
+            val currentLocale = Locale.getDefault(Locale.Category.FORMAT)
+            val current = generation
             val currentZone = TimeZone.getDefault()
             val cachedRules = timeZoneRules
-            if (currentLocale != locale || cachedRules == null || currentZone.id != timeZoneId || !currentZone.hasSameRules(cachedRules)) {
+            if (current != builtFor || currentLocale != locale || cachedRules == null || currentZone.id != timeZoneId || !currentZone.hasSameRules(cachedRules)) {
+                builtFor = current
                 locale = currentLocale
                 timeZoneId = currentZone.id
                 timeZoneRules = currentZone

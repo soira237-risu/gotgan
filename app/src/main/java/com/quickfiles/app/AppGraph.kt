@@ -23,7 +23,7 @@ class AppGraph(context: Context, val repository: StorageRepository = StorageRepo
     val settings = SettingsStore(app)
     /** Crash reports written by the handler [GotganApplication] installs at start. */
     val crashLog = GotganApplication.crashLog(app)
-    val cache = ContentCache(File(app.cacheDir, "content-v1"), repository.offline::copyOf) { settings.settings.first().cacheMiB * 1024L * 1024 }
+    val cache = ContentCache(File(app.cacheDir, "content-v1"), { repository.offline.ensureLoaded(); repository.offline.copyOf(it) }) { settings.settings.first().cacheMiB * 1024L * 1024 }
     val operations = OperationEngine(dao, repository::provider, File(app.filesDir, "transfer-staging"), cache::channel)
     val playback = com.quickfiles.app.playback.PlaybackConnection(app)
     val imageLoader = coil3.ImageLoader.Builder(app).components {

@@ -52,7 +52,7 @@ class DestinationLooksTest {
         nas.file("out/input.txt", "old")
         assertEquals("COMPLETE", copy(ConflictPolicy.RENAME))
         assertEquals("old", nas.text("out/input.txt")); assertEquals("verified original", nas.text("out/input (1).txt"))
-        // Picking the free name from the parent listing looks nothing up, so only the commit check asks for it.
-        assertEquals(1, looks["out/input (1).txt"])
+        // Picking the name already found it free, so planning no longer asks again (it used to be three).
+        assertEquals(2, looks["out/input (1).txt"])
     }
 }

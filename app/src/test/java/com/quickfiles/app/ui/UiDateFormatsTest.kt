@@ -64,6 +64,17 @@ class UiDateFormatsTest {
         assertEquals("defaultDateTime $context @ $millis", defaultDateTime.format(Date(millis)), UiDateFormats.formatDefaultDateTime(millis))
     }
 
+    /** Android lets the format locale differ from the display language; a fresh DateFormat follows the format one. */
+    @Test
+    fun followsTheFormatLocaleNotTheDisplayLanguage() {
+        Locale.setDefault(Locale.KOREA)
+        UiDateFormats.formatShortDateTime(timestamps[4])
+        Locale.setDefault(Locale.Category.FORMAT, Locale.GERMANY)
+        assertAllFormatsMatch(timestamps[4], "format=de, display=ko")
+        UiDateFormats.invalidate()
+        assertAllFormatsMatch(timestamps[4], "after invalidate")
+    }
+
     @Test
     fun parityAcrossLocalesTimeZonesAndEdgeTimestamps() {
         for (locale in locales) {

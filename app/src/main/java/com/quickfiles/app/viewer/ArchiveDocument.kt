@@ -245,24 +245,38 @@ class ArchiveDocument private constructor(private val backend: Backend, val entr
         override fun close() = zip.close()
     }
 
-    private class SevenZBackend(private val file: SevenZFile, private val members: List<SevenZArchiveEntry>, private val ordinals: List<Int>) : Backend {
+    private class SevenZBackend(private var file: SevenZFile, private var members: List<SevenZArchiveEntry>, private val ordinals: List<Int>, private val reopen: () -> SevenZFile) : Backend {
         private var cursor = -1 // raw ordinal the SevenZFile cursor stands on
         private var sequential = true
         private var active: Any? = null
+        private var broken = false
 
-        private fun unsupported(e: PasswordRequiredException): Nothing =
-            throw StorageException(StorageError.UNSUPPORTED, "암호가 걸린 7z 파일은 지원하지 않습니다.", e)
+        /**
+         * SevenZFile keeps one decoder per solid block, even for random access, and a read that failed (a dropped
+         * connection, a damaged block) leaves it unusable. The next member opened then starts from a fresh one.
+         */
+        private inline fun <T> guarded(block: () -> T): T = try { block() }
+            catch (e: PasswordRequiredException) { broken = true; throw StorageException(StorageError.UNSUPPORTED, "암호가 걸린 7z 파일은 지원하지 않습니다.", e) }
+            catch (e: Exception) { broken = true; throw e }
 
         override fun open(index: Int): InputStream {
+            if (broken) {
+                // The old SevenZFile is dropped, not closed: closing it would close the channel both share.
+                val fresh = reopen()
+                val entries = fresh.entries.toList()
+                file = fresh; members = ordinals.map { entries[it] }
+                cursor = -1; sequential = true; broken = false
+            }
+            active = null
             val target = ordinals[index]
             if (sequential && target > cursor) {
                 // Keep the solid folder's decoder alive and walk forward one entry at a time.
-                try {
+                guarded {
                     while (cursor < target) {
                         file.nextEntry ?: throw StorageException(StorageError.READ, "압축파일이 중간에 끝났습니다.")
                         cursor++
                     }
-                } catch (e: PasswordRequiredException) { unsupported(e) }
+                }
                 val token = Any()
                 active = token
                 return object : InputStream() {
@@ -276,7 +290,7 @@ class ArchiveDocument private constructor(private val backend: Backend, val entr
                     override fun read(b: ByteArray, off: Int, len: Int): Int {
                         if (len == 0) return 0
                         if (!live()) return -1
-                        return try { file.read(b, off, len) } catch (e: PasswordRequiredException) { unsupported(e) }
+                        return guarded { file.read(b, off, len) }
                     }
                     // Closing a member must not close the cursor shared by later members.
                     override fun close() {}
@@ -284,9 +298,10 @@ class ArchiveDocument private constructor(private val backend: Backend, val entr
             }
             // Backward seek or revisit: random access reads independently; later opens stay independent too.
             sequential = false
-            active = null
-            return try { file.getInputStream(members[index]) }
-                catch (e: PasswordRequiredException) { unsupported(e) }
+            return object : FilterInputStream(guarded { file.getInputStream(members[index]) }) {
+                override fun read(): Int = guarded { super.read() }
+                override fun read(b: ByteArray, off: Int, len: Int): Int = guarded { super.read(b, off, len) }
+            }
         }
         override fun close() { active = null; file.close() }
     }
@@ -333,7 +348,8 @@ class ArchiveDocument private constructor(private val backend: Backend, val entr
                         } catch (e: Exception) { zip.close(); throw e }
                     }
                     ArchiveFormat.SevenZ -> {
-                        val file = try { SevenZFile.builder().setSeekableByteChannel(channel).get() }
+                        val parse = { channel.position(0); SevenZFile.builder().setSeekableByteChannel(channel).get() }
+                        val file = try { parse() }
                             catch (e: PasswordRequiredException) { throw StorageException(StorageError.UNSUPPORTED, "암호가 걸린 7z 파일은 지원하지 않습니다.", e) }
                         try {
                             val members = mutableListOf<SevenZArchiveEntry>()
@@ -349,7 +365,7 @@ class ArchiveDocument private constructor(private val backend: Backend, val entr
                             // SevenZFile checks each member's CRC itself while reading, so no CRC is passed on.
                             val items = members.map { ArchiveItem(it.name, it.isDirectory, if (it.isDirectory) -1 else it.size) }
                             ArchiveSafety.validate(items)
-                            ArchiveDocument(SevenZBackend(file, members, ordinals), items, format)
+                            ArchiveDocument(SevenZBackend(file, members, ordinals, parse), items, format)
                         } catch (e: Exception) { file.close(); throw e }
                     }
                     is ArchiveFormat.Tar -> {

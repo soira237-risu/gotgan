@@ -794,26 +794,24 @@ class OperationEngine(
             require(source.path.isNotEmpty()) { "저장소 루트는 복사하거나 이동할 수 없습니다." }
             require(source.sourceId != destination.sourceId || !(destination.path == source.path || destination.path.startsWith(source.path + "/"))) { "원본 폴더 안으로 복사하거나 이동할 수 없습니다." }
         }
+        private const val NAME_PROBES = 3
         suspend fun uniqueName(provider: StorageProvider, requested: StorageLocation): StorageLocation {
             val name = requested.path.substringAfterLast('/')
             val parent = requested.parent()!!
-            // One listing replaces the initial stat and up to 10,000 sequential probe lookups on remote storage.
-            // A write-only parent that cannot be listed falls back to the old stat/find probe loop.
-            val siblings: List<FileEntry>? = try { provider.list(parent) } catch (e: StorageException) {
-                if (e.kind == StorageError.ACCESS) null else throw e
-            }
-            val entry = siblings?.firstOrNull { it.location == requested && it.accessError == null } ?: provider.stat(requested)
+            val entry = provider.stat(requested)
             val stem = if (!entry.isDirectory && name.contains('.')) name.substringBeforeLast('.') else name
             val extension = if (!entry.isDirectory && name.contains('.')) "." + name.substringAfterLast('.') else ""
-            val taken = siblings?.mapTo(HashSet()) { it.name.lowercase(java.util.Locale.ROOT) }
+            // The first few names are usually free, and a look each costs less than listing a huge folder.
+            // Past them one listing replaces up to 10,000 lookups; a folder that cannot be listed keeps being probed.
+            var taken: Set<String>? = null
             for (i in 1..10000) {
+                if (i == NAME_PROBES + 1) taken = try {
+                    provider.list(parent).mapTo(HashSet()) { it.name.lowercase(java.util.Locale.ROOT) }
+                } catch (e: StorageException) { if (e.kind == StorageError.ACCESS) null else throw e }
                 val candidate = "$stem ($i)$extension"
-                if (taken != null) {
-                    if (candidate.lowercase(java.util.Locale.ROOT) !in taken) return parent.child(candidate)
-                } else {
-                    val location = parent.child(candidate)
-                    if (provider.find(location) == null) return location
-                }
+                val location = parent.child(candidate)
+                val free = taken?.let { candidate.lowercase(java.util.Locale.ROOT) !in it } ?: (provider.find(location) == null)
+                if (free) return location
             }
             throw StorageException(StorageError.CONFLICT, "사용 가능한 이름을 찾지 못했습니다.")
         }

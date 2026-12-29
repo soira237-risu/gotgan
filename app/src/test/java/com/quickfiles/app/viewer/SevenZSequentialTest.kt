@@ -13,6 +13,9 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.SeekableByteChannel
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 import java.util.concurrent.TimeUnit
@@ -150,6 +153,57 @@ class SevenZSequentialTest {
             // Reading the older stream afterwards stays dead.
             assertEquals(-1, old.read())
         }
+    }
+
+    /** One dropped read, as on a flaky NAS link, must not make every later member of a solid archive unreadable. */
+    private fun assertNextMemberAfterAFailedRead(file: File) {
+        val channel = FlakyChannel(Files.newByteChannel(file.toPath(), StandardOpenOption.READ))
+        runBlocking { ArchiveDocument.open(channel, ArchiveFormat.SevenZ) }.use { doc ->
+            val list = files(doc)
+            for (i in 0..5) assertArrayEquals(expected(list[i]), readFull(doc, list[i]))
+            channel.failNext = true
+            var failed = -1
+            for (i in 6 until list.size) {
+                if (runCatching { readFull(doc, list[i]) }.isFailure) { failed = i; break }
+            }
+            assertTrue("the injected failure must reach a member", failed in 6 until list.size - 1)
+            // Straight on to the next member first, as a viewer paging forward does; re-reading would hide a broken cursor.
+            for (i in (failed + 1 until list.size) + failed) assertArrayEquals(file.name + " after failure " + list[i].name, expected(list[i]), readFull(doc, list[i]))
+        }
+    }
+
+    /** Random access, which a revisit switches to, shares the same decoder underneath and must recover as well. */
+    private fun assertRandomAccessRecovers(file: File) {
+        val channel = FlakyChannel(Files.newByteChannel(file.toPath(), StandardOpenOption.READ))
+        runBlocking { ArchiveDocument.open(channel, ArchiveFormat.SevenZ) }.use { doc ->
+            val list = files(doc)
+            readFull(doc, list[3]); assertArrayEquals(expected(list[1]), readFull(doc, list[1]))
+            channel.failNext = true
+            val failed = (2 until list.size).first { runCatching { readFull(doc, list[it]) }.isFailure }
+            for (i in failed + 1 until list.size) assertArrayEquals(file.name + " after failure " + list[i].name, expected(list[i]), readFull(doc, list[i]))
+        }
+    }
+
+    private class FlakyChannel(private val inner: SeekableByteChannel) : SeekableByteChannel by inner {
+        var failNext = false
+        override fun read(target: ByteBuffer): Int {
+            if (failNext) { failNext = false; throw IOException("connection reset") }
+            return inner.read(target)
+        }
+    }
+
+    @Test fun nonSolidRecoversAfterAFailedRead() = assertNextMemberAfterAFailedRead(nonSolidArchive())
+
+    @Test fun solidRecoversAfterAFailedRead() {
+        assumeTrue("7z command not available; skipping solid failure recovery", cli != null)
+        assertNextMemberAfterAFailedRead(solidArchive())
+    }
+
+    @Test fun nonSolidRandomAccessRecovers() = assertRandomAccessRecovers(nonSolidArchive())
+
+    @Test fun solidRandomAccessRecovers() {
+        assumeTrue("7z command not available; skipping solid random-access recovery", cli != null)
+        assertRandomAccessRecovers(solidArchive())
     }
 
     @Test fun nonSolidForwardFullParity() = assertFullForward(nonSolidArchive())

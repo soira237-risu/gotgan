@@ -132,10 +132,13 @@ internal class PdfRenderQueue : Closeable {
         suspendCancellableCoroutine<Unit> { cont ->
             waiter.cont = cont
             var closedNow = false
+            // Only the immediate grant resumes here. A queued waiter may already have been handed the permit, and resumed,
+            // by release() on another thread before this block ends.
+            var granted = false
             synchronized(lock) {
                 when {
                     closed -> closedNow = true
-                    !busy -> { busy = true; waiter.owned = true }
+                    !busy -> { busy = true; waiter.owned = true; granted = true }
                     else -> { waiter.queued = true; waiters.addLast(waiter) }
                 }
             }
@@ -157,7 +160,7 @@ internal class PdfRenderQueue : Closeable {
                 }
                 next?.cont?.resumeWith(Result.success(Unit))
             }
-            if (waiter.owned) cont.resumeWith(Result.success(Unit))
+            if (granted) cont.resumeWith(Result.success(Unit))
         }
         return waiter
     }

@@ -1,5 +1,8 @@
 package com.quickfiles.app.viewer
 
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
 import com.quickfiles.app.storage.FileEntry
 import com.quickfiles.app.storage.ReadHandle
 import com.quickfiles.app.storage.Revision
@@ -34,6 +37,8 @@ class TextSessionTest {
         var live = 0
         var maxLive = 0
         var lastStream: FakeStream? = null
+        @Volatile var onRead: (Int) -> Unit = {}
+        var failStatAfterOpen = false
 
         inner class FakeStream(start: Int) : InputStream() {
             private var position = start
@@ -57,6 +62,7 @@ class TextSessionTest {
                 System.arraycopy(data, position, buffer, off, n)
                 position += n
                 bytesTransferred += n
+                onRead(position)
                 return n
             }
 
@@ -66,7 +72,10 @@ class TextSessionTest {
         fun breakActiveStream() { lastStream?.broken = true }
 
         override suspend fun list(location: StorageLocation): List<FileEntry> = listOf(entry)
-        override suspend fun stat(location: StorageLocation): FileEntry = entry
+        override suspend fun stat(location: StorageLocation): FileEntry {
+            if (failStatAfterOpen && live > 0) throw StorageException(StorageError.ACCESS, "refused")
+            return entry
+        }
         override suspend fun openRead(location: StorageLocation): ReadHandle = openRead(location, 0, null)
         override suspend fun openRead(location: StorageLocation, offset: Long, expected: Revision?): ReadHandle {
             openAttempts++
@@ -378,5 +387,36 @@ class TextSessionTest {
         assertEquals(0, provider.live)
         assertTrue(cacheOf(session).isEmpty())
         session.close()
+    }
+
+    /** A read cancelled part way leaves the stream further along than the session believes; it must not serve the next read. */
+    @Test fun cancelledForwardReadNeverServesAStreamAtTheWrongPosition() = runBlocking {
+        val data = ByteArray(3 * TextDocument.CHUNK) { ('a'.code + (it / 1024) % 26).toByte() }
+        val provider = FakeProvider(data, ranged = false, etag = "W/\"v1\"")
+        val session = TextDocument.Session(provider, provider.entry)
+        val first = session.read()
+        val next = first.bytes.size.toLong()
+        val job = launch(Dispatchers.Default, start = CoroutineStart.LAZY) { session.read(offset = next) }
+        provider.onRead = { position -> if (position > next + 100_000) job.cancel() }
+        job.join()
+        assertTrue("the read must really be cancelled part way", job.isCancelled)
+        provider.onRead = {}
+        val retried = session.read(offset = next)
+        assertArrayEquals(data.copyOfRange(next.toInt(), next.toInt() + retried.bytes.size), retried.bytes)
+        session.close()
+        assertEquals(0, provider.live)
+    }
+
+    @Test fun failedVersionCheckAfterReadingClosesTheHandle() = runBlocking {
+        val data = ascii(3 * TextDocument.CHUNK)
+        val provider = FakeProvider(data, ranged = false, etag = "W/\"v1\"")
+        val session = TextDocument.Session(provider, provider.entry)
+        provider.failStatAfterOpen = true
+        try { session.read(); throw AssertionError("expected a failure") } catch (e: StorageException) { assertEquals(StorageError.ACCESS, e.kind) }
+        assertEquals("the opened stream leaked", 0, provider.live)
+        provider.failStatAfterOpen = false
+        session.read()
+        session.close()
+        assertEquals(0, provider.live)
     }
 }

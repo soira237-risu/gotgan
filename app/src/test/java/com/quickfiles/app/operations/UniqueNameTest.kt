@@ -88,10 +88,10 @@ class UniqueNameTest {
     private fun loc(name: String) = StorageLocation("nas", "out/$name")
 
     @Test fun fileWithExtensionGetsNumberedSuffixAndSkipsExistingOnes() = runBlocking {
-        val p = crowdedProvider("a.txt" to false, "a (1).txt" to false, "a (3).txt" to false)
+        val p = crowdedProvider("a.txt" to false, "a (1).txt" to false, "a (2).txt" to false, "a (3).txt" to false, "a (4).txt" to false, "a (6).txt" to false)
         val result = OperationEngine.uniqueName(p, loc("a.txt"))
-        assertEquals(loc("a (2).txt"), result)
-        assertEquals("one listing is enough; requested is found in it", 0, p.statCalls)
+        assertEquals(loc("a (5).txt"), result)
+        assertEquals("requested and three probes, then one listing answers the rest", 4, p.statCalls)
         assertEquals(1, p.listCalls)
     }
 
@@ -115,25 +115,28 @@ class UniqueNameTest {
         val p = crowdedProvider("photo.jpg" to false, "PHOTO (1).JPG" to false)
         p.ignoreCase = true
         assertEquals(loc("photo (2).jpg"), OperationEngine.uniqueName(p, loc("photo.jpg")))
+        // The same once the listing, not the server's own lookup, decides.
+        for (i in 2..5) p.file("out/PHOTO ($i).JPG", "x")
+        assertEquals(loc("photo (6).jpg"), OperationEngine.uniqueName(p, loc("photo.jpg")))
+        assertEquals(1, p.listCalls)
     }
 
-    @Test fun requestedNameWithDifferentCaseOnCaseInsensitiveStorageFallsBackToStat() = runBlocking {
+    @Test fun requestedNameWithDifferentCaseOnCaseInsensitiveStorageIsStillFound() = runBlocking {
         val p = crowdedProvider("Photo.jpg" to false)
         p.ignoreCase = true
-        // list returns stored "Photo.jpg"; requested "photo.jpg" is not an exact listing entry, so stat resolves it.
         assertEquals(loc("photo (1).jpg"), OperationEngine.uniqueName(p, loc("photo.jpg")))
-        assertEquals(1, p.statCalls)
-        assertEquals(1, p.listCalls)
+        assertEquals(2, p.statCalls)
+        assertEquals(0, p.listCalls)
     }
 
     @Test fun unlistableParentFallsBackToFindLoop() = runBlocking {
-        val p = crowdedProvider("a.txt" to false, "a (1).txt" to false, "a (3).txt" to false)
+        val p = crowdedProvider("a.txt" to false, "a (1).txt" to false, "a (2).txt" to false, "a (3).txt" to false, "a (4).txt" to false, "a (6).txt" to false)
         p.listError = StorageException(StorageError.ACCESS, "권한 없음")
         val result = OperationEngine.uniqueName(p, loc("a.txt"))
-        assertEquals(loc("a (2).txt"), result)
+        assertEquals(loc("a (5).txt"), result)
         assertEquals(1, p.listCalls)
-        // stat(requested) + find(a (1)) + find(a (2)).
-        assertEquals(3, p.statCalls)
+        // stat(requested) + find(a (1)) .. find(a (5)).
+        assertEquals(6, p.statCalls)
     }
 
     @Test fun unlistableParentFallbackKeepsDirectoryDotsIntact() = runBlocking {
@@ -146,7 +149,7 @@ class UniqueNameTest {
         val p = crowdedProvider("other.txt" to false)
         val error = failure { OperationEngine.uniqueName(p, loc("missing.txt")) }
         assertEquals(StorageError.NOT_FOUND, error.kind)
-        assertEquals(1, p.listCalls)
+        assertEquals(0, p.listCalls)
         assertEquals(1, p.statCalls)
     }
 
@@ -156,16 +159,16 @@ class UniqueNameTest {
         val p = crowdedProvider(*nodes.toTypedArray())
         val error = failure { OperationEngine.uniqueName(p, loc("a.txt")) }
         assertEquals(StorageError.CONFLICT, error.kind)
-        assertEquals(0, p.statCalls)
+        assertEquals(4, p.statCalls)
         assertEquals(1, p.listCalls)
     }
 
     @Test fun networkFailureOnListPropagates() = runBlocking {
-        val p = crowdedProvider("a.txt" to false)
+        val p = crowdedProvider("a.txt" to false, "a (1).txt" to false, "a (2).txt" to false, "a (3).txt" to false)
         p.listError = StorageException(StorageError.NETWORK, "연결 끊김")
         val error = failure { OperationEngine.uniqueName(p, loc("a.txt")) }
         assertEquals(StorageError.NETWORK, error.kind)
-        assertEquals(0, p.statCalls)
+        assertEquals(1, p.listCalls)
     }
 
     @Test fun concurrentCreationBetweenListAndPutNeverOverwrites() = runBlocking {
@@ -174,19 +177,28 @@ class UniqueNameTest {
         phone.file("a.txt", "source content")
         nas.folder("out")
         nas.file("out/a.txt", "existing")
-        nas.file("out/a (1).txt", "foreign content created concurrently")
-        // Stale listing races with another client creating out/a (1).txt right after list().
-        nas.hiddenFromList = setOf("out/a (1).txt")
+        for (i in 1..3) nas.file("out/a ($i).txt", "taken $i")
+        nas.file("out/a (4).txt", "foreign content created concurrently")
+        // Stale listing races with another client creating out/a (4).txt right after list().
+        nas.hiddenFromList = setOf("out/a (4).txt")
         val journal = FakeJournal()
         val engine = OperationEngine(journal, { if (it == "phone") phone else nas }, recordError = { _, _, _ -> })
         val task = engine.enqueue("COPY", listOf(StorageLocation("phone", "a.txt")), StorageLocation("nas", "out"), ConflictPolicy.RENAME)
         engine.drain()
         assertEquals("FAILED", journal.task(task)!!.state)
-        assertEquals("foreign content created concurrently", nas.text("out/a (1).txt"))
+        assertEquals("foreign content created concurrently", nas.text("out/a (4).txt"))
         assertEquals("existing", nas.text("out/a.txt"))
         assertEquals("source content", phone.text("a.txt"))
-        // The unique name chosen from the stale listing was a (1), so no overwrite happened.
+        // The unique name chosen from the stale listing was a (4), so no overwrite happened.
         assertEquals(1, nas.listCalls)
         assertTrue(journal.task(task)!!.message.contains("대상이 존재합니다"))
+    }
+
+    /** The usual "(1) is free" case must not download the listing of a huge folder for every conflicting file. */
+    @Test fun aFreeLowNumberIsFoundWithoutListingTheFolder() = runBlocking {
+        val p = crowdedProvider("a.txt" to false, "a (1).txt" to false)
+        assertEquals(loc("a (2).txt"), OperationEngine.uniqueName(p, loc("a.txt")))
+        assertEquals(0, p.listCalls)
+        assertEquals(3, p.statCalls)
     }
 }
