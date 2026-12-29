@@ -42,6 +42,11 @@ data class SavedValue(@PrimaryKey val key: String, val value: String, val update
 interface ExplorerDao {
     @Upsert suspend fun task(task: FileTask)
     @Query("SELECT * FROM tasks WHERE id = :id") suspend fun task(id: String): FileTask?
+    /** A running transfer's progress, written column by column so a pause or cancel stored meanwhile is never overwritten. Returns the rows changed. */
+    @Query("UPDATE tasks SET bytes = :bytes, totalBytes = :totalBytes, speed = :speed, message = :message, updated = :updated WHERE id = :id AND state = 'RUNNING'") suspend fun progress(id: String, bytes: Long, totalBytes: Long, speed: Long, message: String, updated: Long): Int
+    @Query("UPDATE tasks SET message = :message, speed = 0 WHERE id = :id AND state = 'RUNNING'") suspend fun progressMessage(id: String, message: String): Int
+    /** A running task's per-item counts, written the same way so a pause or cancel stored meanwhile is never overwritten. Returns the rows changed. */
+    @Query("UPDATE tasks SET completed = :completed, skipped = :skipped, failed = :failed, message = :message, updated = :updated WHERE id = :id AND state = 'RUNNING'") suspend fun counts(id: String, completed: Int, skipped: Int, failed: Int, message: String, updated: Long): Int
     @Query("SELECT * FROM tasks ORDER BY created DESC") fun tasks(): Flow<List<FileTask>>
     @Query("SELECT state, bytes, totalBytes FROM tasks WHERE state IN ('RUNNING','QUEUED','PREPARING','PAUSING','CANCELLING')") fun activeProgress(): Flow<List<TaskProgress>>
     @Query("SELECT id FROM tasks WHERE state IN ('COMPLETE','CANCELLED')") fun finishedTaskIds(): Flow<List<String>>
