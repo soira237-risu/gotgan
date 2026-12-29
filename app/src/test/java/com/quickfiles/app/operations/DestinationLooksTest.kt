@@ -1,6 +1,7 @@
 package com.quickfiles.app.operations
 
 import com.quickfiles.app.operations.OperationEngineTest.MemoryStorage
+import com.quickfiles.app.data.decodeLocation
 import com.quickfiles.app.storage.*
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -54,5 +55,26 @@ class DestinationLooksTest {
         assertEquals("old", nas.text("out/input.txt")); assertEquals("verified original", nas.text("out/input (1).txt"))
         // Picking the name already found it free, so planning no longer asks again (it used to be three).
         assertEquals(2, looks["out/input (1).txt"])
+    }
+    private fun stageLooks() = looks.filterKeys { it.startsWith("out/.fileexplorer-") }.values.sum()
+    @Test fun aFreshCopyDoesNotLookForAStageItHasNotMadeYet() {
+        assertEquals("COMPLETE", copy(ConflictPolicy.SKIP))
+        // Only the look before the stage is renamed into place; the stage name was new to this run (it used to be two).
+        assertEquals(1, stageLooks())
+    }
+    @Test fun aResumedCopyStillClearsTheStageItLeftBehind() = runBlocking {
+        nas.corrupt = true
+        val engine = OperationEngine(journal, { if (it == "phone") phone else counting }, recordError = { _, _, _ -> })
+        val task = engine.enqueue("COPY", listOf(StorageLocation("phone", "input.txt")), StorageLocation("nas", "out"), ConflictPolicy.SKIP); engine.drain()
+        assertEquals("FAILED", journal.task(task)!!.state)
+        val item = journal.items(task).single { it.stage.isNotEmpty() }
+        assertEquals("STAGING", item.phase); assertTrue(decodeLocation(item.stage).path in nas.nodes)
+        nas.corrupt = false; looks.clear()
+        engine.resume(task); engine.drain()
+        assertEquals("COMPLETE", journal.task(task)!!.state)
+        assertEquals("verified original", nas.text("out/input.txt"))
+        // The resumed run looks for the old stage, deletes it and uploads afresh.
+        assertEquals(1, nas.deletes); assertFalse(decodeLocation(item.stage).path in nas.nodes)
+        assertEquals(2, stageLooks())
     }
 }
